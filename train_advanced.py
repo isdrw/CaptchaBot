@@ -57,6 +57,8 @@ def parse_args():
                         help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse")
     parser.add_argument("--logit-bias-json", type=str, default=None,
                         help="Path to JSON with per-class logit bias adjustments (applied to test preds)")
+    parser.add_argument("--tune-other-bias", action="store_true",
+                        help="Grid-search Other-class bias offset and write logit-bias JSON")
     return parser.parse_args()
 
 
@@ -328,6 +330,63 @@ def apply_logit_bias(logits, bias_json, class_names):
     return adjusted_logits
 
 
+def tune_other_bias(val_logits_path, valid_loader, device, class_names, output_json_path):
+    """Grid-search Other-class bias offset to maximize validation accuracy."""
+    import json
+    import numpy as np
+    
+    # Load saved logits
+    data = np.load(val_logits_path)
+    logits = data['logits']
+    targets = data['targets']
+    
+    # Find the index of "Other" class
+    other_idx = class_names.index("Other")
+    
+    # Grid of bias offsets: -0.5 to +2.5 in 0.25 steps
+    biases = np.arange(-0.5, 2.75, 0.25)  # -0.5, -0.25, 0.0, 0.25, ..., 2.5
+    
+    best_accuracy = -1.0
+    best_bias = biases[0]
+    
+    print(f"=== Tuning Other-class bias offset ===")
+    print(f"Other class index: {other_idx}")
+    print(f"Bias grid: {list(biases)}")
+    print(f"Total samples: {len(targets)}")
+    print()
+    
+    for bias in biases:
+        # Create bias array: only apply to Other class
+        bias_array = np.zeros(len(class_names))
+        bias_array[other_idx] = bias
+        
+        # Apply bias to logits
+        adjusted_logits = logits + bias_array
+        
+        # Compute predictions and accuracy
+        preds = np.argmax(adjusted_logits, axis=1)
+        accuracy = np.mean(preds == targets)
+        
+        print(f"  Bias {bias:+.2f}: accuracy = {accuracy:.4f} ({np.sum(preds == targets)}/{len(targets)})")
+        
+        if accuracy > best_accuracy:
+            best_accuracy = accuracy
+            best_bias = bias
+    
+    print()
+    print(f"Best bias offset for 'Other': {best_bias:+.2f} (accuracy: {best_accuracy:.4f})")
+    
+    # Write JSON file
+    bias_dict = {"Other": float(best_bias)}
+    with open(output_json_path, 'w') as f:
+        json.dump(bias_dict, f, indent=2)
+    
+    print(f"=== Wrote bias JSON to: {output_json_path} ===")
+    print(f"Bias dict: {bias_dict}")
+    
+    return best_bias
+
+
 def main():
     args = parse_args()
 
@@ -454,7 +513,7 @@ def main():
 
         # --- Validation ---
         valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(
-            model, valid_loader, criterion, device, class_names, save_path=best_logits_path)
+            model, valid_loader, criterion, device, class_names)
 
         # Step scheduler
         scheduler.step(valid_acc)
@@ -462,14 +521,18 @@ def main():
         print(f"Epoch {epoch:02d}/{args.epochs}: TrainLoss={train_loss:.4f}, TrainAcc={train_acc:.4f} | "
               f"ValidLoss={valid_loss:.4f}, ValidAcc={valid_acc:.4f}, ValidF1={valid_f1:.4f}")
 
-        # Early stopping check
+        # Early stopping check - only save logits when we have a new best model
         if valid_acc > best_valid_acc:
             best_valid_acc = valid_acc
             epochs_without_improvement = 0
             torch.save({"epoch": epoch, "model_state": model.state_dict(),
                         "optimizer_state": optimizer.state_dict(),
                         "valid_acc": valid_acc}, best_checkpoint)
-            print("  → Saved best checkpoint")
+            # Save logits alongside the best checkpoint
+            valid_loss2, valid_acc2, valid_f2, valid_report2, valid_cm2 = validate(
+                model, valid_loader, criterion, device, class_names,
+                save_path=best_logits_path)
+            print("  → Saved best checkpoint and logits")
         else:
             epochs_without_improvement += 1
             print(f"  ⏳ Patience: {epochs_without_improvement}/{args.patience}")
@@ -488,7 +551,10 @@ def main():
     for name, param in model.named_parameters():
         param.requires_grad = True
 
-    valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(model, valid_loader, criterion, device, class_names)
+    # Save logits matching the best model weights
+    valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(
+        model, valid_loader, criterion, device, class_names,
+        save_path=best_logits_path)
 
     print(f"\nBest valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
     print("\n=== Validation Classification Report ===")
@@ -574,6 +640,15 @@ def main():
     print(f"  Predictions: {csv_path} (ImageName + {len(class_order)} class logits)")
     if args.logit_bias_json is not None:
         print(f"  Logit bias adjustments applied from: {args.logit_bias_json}")
+    
+    # Tuner for Other-class bias
+    if args.tune_other_bias:
+        print()
+        print("=== Other-Class Bias Tuning ===")
+        tune_other_bias(best_logits_path, valid_loader, device, class_names,
+                        os.path.join(args.output_dir, "logit_bias_other.json"))
+        print()
+        print(f"Run with --logit-bias-json {args.output_dir}/logit_bias_other.json")
 
 
 if __name__ == "__main__":
