@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Advanced CAPTCHA Image Classification Training Script.
-Fixes: backbone_lr wiring, two-stage fine-tuning, AMP, validation metrics, imbalance options.
+Additions: TTA hflip, --weight-power, val logits saving, logit-bias adjustments.
 """
 
 import argparse
@@ -50,6 +50,13 @@ def parse_args():
     parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze layer3 after freeze-epochs")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
+    # New: TTA and weight options
+    parser.add_argument("--tta-hflip", action="store_true", default=False,
+                        help="Test-time augmentation with horizontal flip averaging")
+    parser.add_argument("--weight-power", type=float, default=0.5,
+                        help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse")
+    parser.add_argument("--logit-bias-json", type=str, default=None,
+                        help="Path to JSON with per-class logit bias adjustments (applied to test preds)")
     return parser.parse_args()
 
 
@@ -94,6 +101,27 @@ def load_data(args):
         print(f"  {cls:12s}: {count:4d} images ({pct:5.1f}%)")
     print(f"  Total training images: {len(all_train_targets)}")
 
+    # Build class weights using the new --weight-power option
+    power = args.weight_power
+    if power == 0.0:
+        weights = np.ones(len(class_names), dtype=np.float64)
+        print("=> No class weighting (weight-power=0.0)")
+    elif power == 0.5:
+        weights = 1.0 / np.sqrt(class_counts + 1e-6)
+        weights = weights / weights.sum() * len(class_names)
+        print(f"=> sqrt(inverse freq weights (weight-power=0.5)")
+    elif power == 1.0:
+        weights = 1.0 / (class_counts + 1e-6)
+        weights = weights / weights.sum() * len(class_names)
+        print(f"=> inverse freq weights (weight-power=1.0)")
+    else:
+        # General power: w_i = 1 / (count^power)
+        weights = 1.0 / (np.clip(class_counts, 1, None) ** power)
+        weights = weights / weights.sum() * len(class_names)
+        print(f"=> Custom power weights (weight-power={power})")
+
+    weight_tensor = torch.tensor(weights, dtype=torch.float32)
+
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
                               num_workers=args.num_workers, pin_memory=True)
     valid_loader = DataLoader(valid_dataset, batch_size=args.batch_size, shuffle=False,
@@ -103,7 +131,7 @@ def load_data(args):
         'train_loader': train_loader, 'valid_loader': valid_loader,
         'num_classes': len(class_names), 'class_names': class_names,
         'class_counts': class_counts, 'train_dataset': train_dataset,
-        'valid_dataset': valid_dataset
+        'valid_dataset': valid_dataset, 'weight_tensor': weight_tensor
     }
 
 
@@ -159,11 +187,11 @@ def build_model(args, num_classes):
 def compute_class_weights_imbalance(class_counts, mode="smoothed", freq_smooth=0.1):
     """Compute class weights from pre-counted class_counts array."""
     if mode == "smoothed":
-        weights = (freq_smooth + 1.0) / (class_counts + freq_smooth * 12)
-        weights = weights / weights.sum() * 12
+        weights = (freq_smooth + 1.0) / (class_counts + freq_smooth * len(class_counts))
+        weights = weights / weights.sum() * len(class_counts)
     elif mode == "sqrt_inv":
         weights = 1.0 / np.sqrt(class_counts + 1e-6)
-        weights = weights / weights.sum() * 12
+        weights = weights / weights.sum() * len(class_counts)
     else:
         weights = None
     return torch.tensor(weights, dtype=torch.float32) if weights is not None else None
@@ -181,6 +209,23 @@ class AverageMeter:
         self.sum += val * n
         self.count += n
         self.avg = self.sum / self.count
+
+
+def _tta_forward(model, input, device):
+    """Forward pass with optional horizontal flip TTA."""
+    # input: [B, 3, H, W]
+    with torch.no_grad():
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+            output1 = model(input)
+
+        # Flip horizontally
+        input_flipped = input.flip(3)  # flip along width dimension
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+            output2 = model(input_flipped)
+
+        # Average logits
+        output_avg = (output1 + output2) / 2.0
+    return output_avg
 
 
 def train_one_epoch(model, loader, optimizer, criterion, device, scaler, current_epoch=None, freeze_epochs=None):
@@ -213,13 +258,14 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, current
     return losses.avg, correct / total
 
 
-def validate(model, loader, criterion, device, class_names):
+def validate(model, loader, criterion, device, class_names, save_path=None):
     model.eval()
     losses = AverageMeter()
     correct = 0
     total = 0
     all_preds = []
     all_targets = []
+    all_logits = []
 
     with torch.no_grad():
         with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
@@ -234,10 +280,10 @@ def validate(model, loader, criterion, device, class_names):
                 correct += predicted.eq(labels).sum().item()
                 all_preds.extend(predicted.cpu().numpy())
                 all_targets.extend(labels.cpu().numpy())
+                all_logits.extend(outputs.cpu().numpy())
 
     avg_loss = losses.avg
     avg_acc = correct / total
-
     n_classes = len(class_names)
     target_labels = list(range(n_classes))
     avg_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0) if len(set(all_targets)) > 1 else 0.0
@@ -254,7 +300,32 @@ def validate(model, loader, criterion, device, class_names):
         labels=target_labels
     ) if all_targets else np.array([[0]])
 
+    # Save logits if path provided
+    if save_path is not None:
+        np.savez(save_path,
+                 logits=np.array(all_logits),
+                 targets=np.array(all_targets),
+                 class_names=class_names)
+        print(f"=> Saved validation logits to {save_path}")
+
     return avg_loss, avg_acc, avg_f1, report, cm
+
+
+def apply_logit_bias(logits, bias_json, class_names):
+    """Apply per-class logit bias adjustments from a JSON file."""
+    import json
+    with open(bias_json, 'r') as f:
+        bias_dict = json.load(f)
+
+    # Build bias array matching class order
+    bias_array = np.zeros(len(class_names))
+    for i, cls_name in enumerate(class_names):
+        if cls_name in bias_dict:
+            bias_array[i] = bias_dict[cls_name]
+
+    # Apply: logits_adjusted = logits + bias
+    adjusted_logits = logits + bias_array
+    return adjusted_logits
 
 
 def main():
@@ -274,6 +345,7 @@ def main():
     num_classes = data['num_classes']
     class_names = data['class_names']
     class_counts = data['class_counts']
+    weight_tensor = data['weight_tensor']
 
     # Build model
     model = build_model(args, num_classes).to(device)
@@ -298,7 +370,6 @@ def main():
     optimizer = optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
 
     # Compute class weights
-    weight_tensor = compute_class_weights_imbalance(class_counts, args.imbalance_mode, args.freq_smooth)
     criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device) if weight_tensor is not None else None)
 
     # Scheduler - created once, will be recreated in Phase 2 if needed
@@ -309,6 +380,7 @@ def main():
     best_valid_acc = 0.0
     epochs_without_improvement = 0
     best_checkpoint = os.path.join(args.output_dir, "best_model.pth")
+    best_logits_path = os.path.join(args.output_dir, "val_logits.npz")
     os.makedirs(args.output_dir, exist_ok=True)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda")) if device.type == "cuda" else None
 
@@ -381,7 +453,8 @@ def main():
             train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, scaler)
 
         # --- Validation ---
-        valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(model, valid_loader, criterion, device, class_names)
+        valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(
+            model, valid_loader, criterion, device, class_names, save_path=best_logits_path)
 
         # Step scheduler
         scheduler.step(valid_acc)
@@ -422,7 +495,7 @@ def main():
     print(valid_report)
 
     # ==========================================
-    # 8. Generate Predictions
+    # 8. Generate Predictions (with optional TTA and logit bias)
     # ==========================================
     model.eval()
     all_preds = []
@@ -454,29 +527,53 @@ def main():
     ])
     test_dataset = TestImageDatasetFN(args.test_dir, test_transform)
 
+    # Test with optional TTA
+    tta = args.tta_hflip
+    print(f"=> {'Test-time horizontal flip TTA enabled' if tta else 'Test-time augmentation disabled'}")
+
     with torch.no_grad():
         for inputs, fnames in DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
                                          num_workers=args.num_workers,
                                          pin_memory=(device.type == "cuda")):
             inputs = inputs.to(device)
-            with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
-                outputs = model(inputs)
+
+            if tta:
+                # Average logits over original and hflip
+                with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+                    outputs1 = model(inputs)
+                inputs_flipped = inputs.flip(3)
+                with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+                    outputs2 = model(inputs_flipped)
+                outputs = (outputs1 + outputs2) / 2.0
+            else:
+                with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+                    outputs = model(inputs)
+
             all_preds.extend(outputs.cpu().numpy())
             all_files.extend(fnames)
+
+    # Apply logit bias adjustment if specified
+    if args.logit_bias_json is not None:
+        print(f"=> Applying logit bias from {args.logit_bias_json}")
+        all_preds = apply_logit_bias(np.array(all_preds), args.logit_bias_json, class_names)
 
     class_order = class_names
     df_data = [[fn] + list(p) for fn, p in zip(all_files, all_preds)]
     import pandas as pd
     df = pd.DataFrame(df_data, columns=["ImageName"] + class_order)
     os.makedirs(args.output_dir, exist_ok=True)
-    df.to_csv(os.path.join(args.output_dir, "captcha_predictions.csv"), index=False)
-    print(f"Saved predictions: {len(all_files)} images, shape {df.shape}")
+    csv_path = os.path.join(args.output_dir, "captcha_predictions.csv")
+    df.to_csv(csv_path, index=False)
+    print(f"Saved predictions: {len(all_files)} images, shape {df.shape} -> {csv_path}")
 
     print("\n=== SUMMARY ===")
-    print(f"  Stratified split: yes | Imbalance: {args.imbalance_mode} | Model: {args.model}")
-    print(f"  Freeze-epochs: {args.freeze_epochs} | Unfreeze layer3: {args.unfreeze_layer3}")
+    print(f"  Stratified split: yes | Imbalance: weight-power={args.weight_power} | Model: {args.model}")
+    print(f"  TTA hflip: {args.tta_hflip} | Freeze-epochs: {args.freeze_epochs} | Unfreeze layer3: {args.unfreeze_layer3}")
     print(f"  Best valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
-    print(f"  Predictions: prediction/captcha_predictions.csv (ImageName + {len(class_order)} class logits)")
+    print(f"  Logits saved: {os.path.basename(best_logits_path)}")
+    print(f"  Predictions: {csv_path} (ImageName + {len(class_order)} class logits)")
+    if args.logit_bias_json is not None:
+        print(f"  Logit bias adjustments applied from: {args.logit_bias_json}")
 
 
 if __name__ == "__main__":
