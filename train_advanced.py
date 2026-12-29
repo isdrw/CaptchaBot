@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 """
 Advanced CAPTCHA Image Classification Training Script.
-Evaluates, tunes logit bias, and generates predictions without retraining.
+Includes: stratified split, two-stage fine-tuning, differential LR, AMP,
+class weighting, val logits saving, TTA hflip, bias tuning, and --eval-only mode.
 """
 
 import argparse
+import json
 import os
-import pathlib
 import random
-import time
-from collections import Counter
 
 import numpy as np
+import pandas as pd
+from PIL import Image
+from sklearn.metrics import classification_report, confusion_matrix, f1_score
+from sklearn.model_selection import StratifiedShuffleSplit
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, models, transforms
 from torchvision.models import ResNet18_Weights
-from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix
-from sklearn.model_selection import StratifiedShuffleSplit
-import matplotlib.pyplot as plt
 
 
 def set_seed(seed: int = 42):
@@ -44,17 +44,14 @@ def parse_args():
     parser.add_argument("--model", type=str, choices=["scratch", "resnet18"], default="resnet18")
     parser.add_argument("--img-size", type=int, default=224)
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--lr", type=float, default=1e-3, help="Classifier LR after unfreeze")
+    parser.add_argument("--lr", type=float, default=1e-3, help="Classifier LR")
     parser.add_argument("--backbone-lr", type=float, default=1e-4, help="Backbone LR after unfreeze")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--imbalance-mode", type=str, choices=["smoothed", "sqrt_inv", "none"], default="smoothed")
-    parser.add_argument("--freq-smooth", type=float, default=0.1)
     parser.add_argument("--patience", type=int, default=7)
     parser.add_argument("--freeze-epochs", type=int, default=2, help="Epochs to train only fc (head)")
     parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze layer3 after freeze-epochs")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
-    # New: TTA and weight options
     parser.add_argument("--tta-hflip", action="store_true", default=False,
                         help="Test-time augmentation with horizontal flip averaging")
     parser.add_argument("--weight-power", type=float, default=0.5,
@@ -64,6 +61,24 @@ def parse_args():
     parser.add_argument("--tune-other-bias", action="store_true",
                         help="Grid-search Other-class bias offset and write logit-bias JSON")
     return parser.parse_args()
+
+
+class TestImageDataset(Dataset):
+    def __init__(self, folder, transform=None):
+        self.folder = folder
+        self.transform = transform
+        self.img_names = sorted(f for f in os.listdir(folder) if f.endswith(".png"))
+
+    def __len__(self):
+        return len(self.img_names)
+
+    def __getitem__(self, idx):
+        img_name = self.img_names[idx]
+        img_path = os.path.join(self.folder, img_name)
+        image = Image.open(img_path).convert("RGB")
+        if self.transform:
+            image = self.transform(image)
+        return image, img_name
 
 
 def load_data(args):
@@ -83,124 +98,138 @@ def load_data(args):
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
 
-    full_dataset = datasets.ImageFolder(args.data_dir, transform=train_transform)
+    full_dataset = datasets.ImageFolder(args.data_dir)
     class_names = full_dataset.classes
-    assert len(class_names) == 12, f"Expected 12 classes, got {len(class_names)}"
+    num_classes = len(class_names)
+    assert num_classes == 12, f"Expected 12 classes, got {num_classes}"
 
     targets = [label for _, label in full_dataset.samples]
     sss = StratifiedShuffleSplit(n_splits=1, test_size=0.2, random_state=args.seed)
     train_idx, valid_idx = next(sss.split(range(len(full_dataset)), targets))
 
-    # Apply transforms properly
-    train_dataset = datasets.ImageFolder(args.data_dir, transform=train_transform)
-    valid_dataset_orig = datasets.ImageFolder(args.data_dir, transform=val_transform)
-    train_dataset = Subset(train_dataset, train_idx)
-    valid_dataset = Subset(valid_dataset_orig, valid_idx)
+    train_dataset = Subset(datasets.ImageFolder(args.data_dir, transform=train_transform), train_idx)
+    valid_dataset = Subset(datasets.ImageFolder(args.data_dir, transform=val_transform), valid_idx)
 
-    # Class counts from training split via bincount (fast, no iteration over loader)
     all_train_targets = [targets[i] for i in train_idx]
-    class_counts = np.bincount(all_train_targets, minlength=len(class_names))
+    class_counts = np.bincount(all_train_targets, minlength=num_classes)
     print("=== Training Set Class Distribution ===")
     for i, cls in enumerate(class_names):
         count = int(class_counts[i])
-        pct = 100.0 * count / len(all_train_targets) if len(all_train_targets) > 0 else 0
+        pct = 100.0 * count / len(all_train_targets) if all_train_targets else 0.0
         print(f"  {cls:12s}: {count:4d} images ({pct:5.1f}%)")
     print(f"  Total training images: {len(all_train_targets)}")
 
-    # Build class weights using the new --weight-power option
     power = args.weight_power
     if power == 0.0:
-        weights = np.ones(len(class_names), dtype=np.float64)
+        weights = np.ones(num_classes, dtype=np.float64)
         print("=> No class weighting (weight-power=0.0)")
-    elif power == 0.5:
-        weights = 1.0 / np.sqrt(class_counts + 1e-6)
-        weights = weights / weights.sum() * len(class_names)
-        print(f"=> sqrt(inverse freq weights (weight-power=0.5)")
-    elif power == 1.0:
-        weights = 1.0 / (class_counts + 1e-6)
-        weights = weights / weights.sum() * len(class_names)
-        print(f"=> inverse freq weights (weight-power=1.0)")
     else:
-        # General power: w_i = 1 / (count^power)
         weights = 1.0 / (np.clip(class_counts, 1, None) ** power)
-        weights = weights / weights.sum() * len(class_names)
-        print(f"=> Custom power weights (weight-power={power})")
+        weights = weights / weights.sum() * num_classes
+        print(f"=> Power class weights (weight-power={power})")
 
     weight_tensor = torch.tensor(weights, dtype=torch.float32)
+    pin_mem = torch.cuda.is_available()
 
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
-                              num_workers=args.num_workers, pin_memory=True)
-    valid_loader = DataLoader(valid_dataset, batch_size=args.batch_size, shuffle=False,
-                              num_workers=args.num_workers, pin_memory=True)
+    train_loader = DataLoader(
+        train_dataset, batch_size=args.batch_size, shuffle=True,
+        num_workers=args.num_workers, pin_memory=pin_mem
+    )
+    valid_loader = DataLoader(
+        valid_dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=pin_mem
+    )
+
+    test_dataset = TestImageDataset(args.test_dir, transform=val_transform)
+    test_loader = DataLoader(
+        test_dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=pin_mem
+    )
 
     return {
-        'train_loader': train_loader, 'valid_loader': valid_loader,
-        'num_classes': len(class_names), 'class_names': class_names,
-        'class_counts': class_counts, 'train_dataset': train_dataset,
-        'valid_dataset': valid_dataset, 'weight_tensor': weight_tensor
+        "train_loader": train_loader,
+        "valid_loader": valid_loader,
+        "test_loader": test_loader,
+        "num_classes": num_classes,
+        "class_names": class_names,
+        "class_counts": class_counts,
+        "weight_tensor": weight_tensor,
     }
 
 
-def build_model(args, num_classes):
+def _scratch_cnn(num_classes: int) -> nn.Module:
+    model = nn.Sequential(
+        nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3),
+        nn.BatchNorm2d(64), nn.ReLU(inplace=True), nn.MaxPool2d(3, stride=2, padding=1),
+        nn.Conv2d(64, 128, kernel_size=3, padding=1), nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+        nn.MaxPool2d(2, stride=2),
+        nn.AdaptiveAvgPool2d((1, 1)), nn.Flatten(), nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.5),
+        nn.Linear(256, num_classes),
+    )
+    for m in model.modules():
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+        elif isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, std=0.001)
+    return model
+
+
+def build_model(args, num_classes: int) -> nn.Module:
     if args.model == "scratch":
         print("=> Building scratch CNN...")
-        model = nn.Sequential(
-            nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3),
-            nn.BatchNorm2d(64), nn.ReLU(inplace=True), nn.MaxPool2d(3, stride=2, padding=1),
-            nn.Conv2d(64, 128, kernel_size=3, padding=1), nn.BatchNorm2d(128), nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, stride=2),
-            nn.AdaptiveAvgPool2d((1, 1)), nn.Flatten(), nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.5),
-            nn.Linear(256, num_classes)
-        )
-        for m in model.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
-            elif isinstance(m, nn.Linear):
-                nn.init.normal_(m.weight, std=0.001)
+        return _scratch_cnn(num_classes)
+
+    print("=> Building ResNet18 with ImageNet weights...")
+    try:
+        model = models.resnet18(weights=ResNet18_Weights.DEFAULT)
+        for name, param in model.named_parameters():
+            param.requires_grad = "fc" in name
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
         return model
-
-    elif args.model == "resnet18":
-        print("=> Building ResNet18 with ImageNet weights...")
-        try:
-            weights = ResNet18_Weights.DEFAULT
-            model = models.resnet18(weights=weights)
-            # Initially freeze all except fc
-            for name, param in model.named_parameters():
-                if 'fc' not in name:
-                    param.requires_grad = False
-            num_ftrs = model.fc.in_features
-            model.fc = nn.Linear(num_ftrs, num_classes)
-        except Exception as e:
-            print(f"Failed ImageNet weights: {e}, using scratch")
-            model = nn.Sequential(
-                nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3),
-                nn.BatchNorm2d(64), nn.ReLU(inplace=True), nn.MaxPool2d(3, stride=2, padding=1),
-                nn.Conv2d(64, 128, kernel_size=3, padding=1), nn.BatchNorm2d(128), nn.ReLU(inplace=True),
-                nn.MaxPool2d(2, stride=2),
-                nn.AdaptiveAvgPool2d((1, 1)), nn.Flatten(), nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.5),
-                nn.Linear(256, num_classes)
-            )
-            for m in model.modules():
-                if isinstance(m, nn.Conv2d):
-                    nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
-                elif isinstance(m, nn.Linear):
-                    nn.init.normal_(m.weight, std=0.001)
-        return model
-
-    return None
+    except Exception as exc:
+        print(f"Failed ImageNet weights: {exc}, falling back to scratch CNN")
+        return _scratch_cnn(num_classes)
 
 
-def compute_class_weights_imbalance(class_counts, mode="smoothed", freq_smooth=0.1):
-    """Compute class weights from pre-counted class_counts array."""
-    if mode == "smoothed":
-        weights = (freq_smooth + 1.0) / (class_counts + freq_smooth * len(class_counts))
-        weights = weights / weights.sum() * len(class_counts)
-    elif mode == "sqrt_inv":
-        weights = 1.0 / np.sqrt(class_counts + 1e-6)
-        weights = weights / weights.sum() * len(class_counts)
-    else:
-        weights = None
-    return torch.tensor(weights, dtype=torch.float32) if weights is not None else None
+def set_resnet_trainable(model: nn.Module, freeze_backbone: bool, unfreeze_layer3: bool):
+    if not hasattr(model, "fc"):
+        return
+    for name, param in model.named_parameters():
+        if "fc" in name:
+            param.requires_grad = True
+        elif freeze_backbone:
+            param.requires_grad = False
+        elif "layer4" in name or (unfreeze_layer3 and "layer3" in name):
+            param.requires_grad = True
+
+
+def build_optimizer(model: nn.Module, args, phase2: bool):
+    if not phase2 or not hasattr(model, "fc"):
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        return optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+
+    fc_params, decay_params, no_decay_params = [], [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if "fc" in name:
+            fc_params.append(param)
+        elif "bn" in name or "bias" in name:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    return optim.AdamW([
+        {"params": fc_params, "lr": args.lr, "weight_decay": args.weight_decay},
+        {"params": decay_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
+        {"params": no_decay_params, "lr": args.backbone_lr, "weight_decay": 0.0},
+    ])
+
+
+def make_scheduler(optimizer, patience: int):
+    return optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=0.5, patience=max(1, patience // 2)
+    )
 
 
 class AverageMeter:
@@ -217,420 +246,240 @@ class AverageMeter:
         self.avg = self.sum / self.count
 
 
+def train_one_epoch(model, loader, optimizer, criterion, device, scaler):
+    model.train()
+    losses = AverageMeter()
+    correct = 0
+    total = 0
+    use_amp = device.type == "cuda"
+
+    for inputs, labels in loader:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer.zero_grad()
+        with torch.amp.autocast(device.type, enabled=use_amp):
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
+
+        losses.update(loss.item(), inputs.size(0))
+        _, predicted = outputs.max(1)
+        total += labels.size(0)
+        correct += predicted.eq(labels).sum().item()
+
+    return losses.avg, correct / total
+
+
+@torch.no_grad()
 def validate(model, loader, criterion, device, class_names, save_path=None):
-    """Validate the model and optionally save logits."""
     model.eval()
     losses = AverageMeter()
     correct = 0
     total = 0
-    all_preds = []
-    all_targets = []
-    all_logits = []
+    all_preds, all_targets, all_logits = [], [], []
+    use_amp = device.type == "cuda"
 
-    with torch.no_grad():
-        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
-            for inputs, labels in loader:
-                inputs, labels = inputs.to(device), labels.to(device)
-                outputs = model(inputs)
-                loss = criterion(outputs, labels)
+    for inputs, labels in loader:
+        inputs, labels = inputs.to(device), labels.to(device)
+        with torch.amp.autocast(device.type, enabled=use_amp):
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
 
-                losses.update(loss.item(), inputs.size(0))
-                _, predicted = outputs.max(1)
-                total += labels.size(0)
-                correct += predicted.eq(labels).sum().item()
-                all_preds.extend(predicted.cpu().numpy())
-                all_targets.extend(labels.cpu().numpy())
-                all_logits.extend(outputs.cpu().numpy())
+        losses.update(loss.item(), inputs.size(0))
+        _, predicted = outputs.max(1)
+        total += labels.size(0)
+        correct += predicted.eq(labels).sum().item()
+        all_preds.extend(predicted.cpu().numpy())
+        all_targets.extend(labels.cpu().numpy())
+        all_logits.extend(outputs.cpu().numpy())
 
     avg_loss = losses.avg
     avg_acc = correct / total
-    n_classes = len(class_names)
-    target_labels = list(range(n_classes))
-    avg_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0) if len(set(all_targets)) > 1 else 0.0
-
+    target_labels = list(range(len(class_names)))
+    avg_f1 = f1_score(all_targets, all_preds, average="macro", zero_division=0) if len(set(all_targets)) > 1 else 0.0
     report = classification_report(
-        all_targets, all_preds,
-        labels=target_labels,
-        target_names=class_names,
-        zero_division=0
+        all_targets, all_preds, labels=target_labels, target_names=class_names, zero_division=0
     )
+    cm = confusion_matrix(all_targets, all_preds, labels=target_labels) if all_targets else np.array([[0]])
 
-    cm = confusion_matrix(
-        all_targets, all_preds,
-        labels=target_labels
-    ) if all_targets else np.array([[0]])
-
-    # Save logits if path provided
     if save_path is not None:
-        np.savez(save_path,
-                 logits=np.array(all_logits),
-                 targets=np.array(all_targets),
-                 class_names=class_names)
+        np.savez(
+            save_path,
+            logits=np.asarray(all_logits),
+            targets=np.asarray(all_targets),
+            class_names=np.asarray(class_names),
+        )
         print(f"=> Saved validation logits to {save_path}")
 
     return avg_loss, avg_acc, avg_f1, report, cm
 
 
-def apply_logit_bias(logits, bias_json, class_names):
-    """Apply per-class logit bias adjustments from a JSON file."""
-    import json
-    with open(bias_json, 'r') as f:
+def apply_logit_bias(logits: np.ndarray, bias_json: str, class_names: list[str]) -> np.ndarray:
+    with open(bias_json, "r") as f:
         bias_dict = json.load(f)
-
-    # Build bias array matching class order
-    bias_array = np.zeros(len(class_names))
-    for i, cls_name in enumerate(class_names):
-        if cls_name in bias_dict:
-            bias_array[i] = bias_dict[cls_name]
-
-    # Apply: logits_adjusted = logits + bias
-    adjusted_logits = logits + bias_array
-    return adjusted_logits
+    bias_array = np.array([float(bias_dict.get(cls, 0.0)) for cls in class_names], dtype=np.float64)
+    return logits + bias_array
 
 
-def tune_other_bias(val_logits_path, class_names, output_json_path):
-    """Grid-search Other-class bias offset to maximize validation accuracy."""
-    import numpy as np
-    import json
-    
-    # Load saved logits
+def tune_other_bias(val_logits_path: str, class_names: list[str], output_json_path: str) -> float:
     data = np.load(val_logits_path)
-    logits = data['logits']
-    targets = data['targets']
-    
-    # Find the index of "Other" class
+    logits = data["logits"]
+    targets = data["targets"]
     other_idx = class_names.index("Other")
-    
-    # Grid of bias offsets: -0.5 to +2.5 in 0.25 steps
-    biases = np.arange(-0.5, 2.75, 0.25)  # -0.5, -0.25, 0.0, 0.25, ..., 2.5
-    
-    best_accuracy = -1.0
-    best_bias = biases[0]
-    
-    print(f"=== Tuning Other-class bias offset ===")
-    print(f"Other class index: {other_idx}")
-    print(f"Bias grid: {list(biases)}")
-    print(f"Total samples: {len(targets)}")
-    print()
-    
+
+    biases = np.arange(-0.5, 2.75, 0.25)
+    best_acc = -1.0
+    best_bias = float(biases[0])
+
+    print("=== Tuning Other-class bias offset ===")
     for bias in biases:
-        # Create bias array: only apply to Other class
-        bias_array = np.zeros(len(class_names))
-        bias_array[other_idx] = bias
-        
-        # Apply bias to logits
-        adjusted_logits = logits + bias_array
-        
-        # Compute predictions and accuracy
-        preds = np.argmax(adjusted_logits, axis=1)
-        accuracy = np.mean(preds == targets)
-        
-        print(f"  Bias {bias:+.2f}: accuracy = {accuracy:.4f} ({np.sum(preds == targets)}/{len(targets)})")
-        
-        if accuracy > best_accuracy:
-            best_accuracy = accuracy
-            best_bias = bias
-    
-    print()
-    print(f"Best bias offset for 'Other': {best_bias:+.2f} (accuracy: {best_accuracy:.4f})")
-    
-    # Write JSON file
-    bias_dict = {"Other": float(best_bias)}
-    with open(output_json_path, 'w') as f:
+        adj = logits.copy()
+        adj[:, other_idx] += bias
+        preds = np.argmax(adj, axis=1)
+        acc = float(np.mean(preds == targets))
+        print(f"  Bias {bias:+.2f}: accuracy = {acc:.4f}")
+        if acc > best_acc:
+            best_acc = acc
+            best_bias = float(bias)
+
+    bias_dict = {"Other": best_bias}
+    with open(output_json_path, "w") as f:
         json.dump(bias_dict, f, indent=2)
-    
-    print(f"=== Wrote bias JSON to: {output_json_path} ===")
-    print(f"Bias dict: {bias_dict}")
-    
+    print(f"=> Best Other bias: {best_bias:+.2f} (val acc={best_acc:.4f}) -> {output_json_path}")
     return best_bias
+
+
+@torch.no_grad()
+def predict_test(model, test_loader, device, tta_hflip: bool, bias_json: str | None, class_names: list[str]):
+    model.eval()
+    all_preds, all_files = [], []
+    use_amp = device.type == "cuda"
+
+    for inputs, fnames in test_loader:
+        inputs = inputs.to(device)
+        with torch.amp.autocast(device.type, enabled=use_amp):
+            outputs = model(inputs)
+            if tta_hflip:
+                outputs = 0.5 * (outputs + model(inputs.flip(3)))
+        all_preds.append(outputs.cpu().numpy())
+        all_files.extend(fnames)
+
+    logits = np.vstack(all_preds) if all_preds else np.zeros((0, len(class_names)))
+    if bias_json is not None:
+        print(f"=> Applying logit bias from {bias_json}")
+        logits = apply_logit_bias(logits, bias_json, class_names)
+    return all_files, logits
+
+
+def save_predictions_csv(files, logits, class_names, output_dir: str) -> str:
+    os.makedirs(output_dir, exist_ok=True)
+    df = pd.DataFrame(logits, columns=class_names)
+    df.insert(0, "ImageName", files)
+    csv_path = os.path.join(output_dir, "captcha_predictions.csv")
+    df.to_csv(csv_path, index=False)
+    print(f"Saved predictions: {len(files)} images, shape {df.shape} -> {csv_path}")
+    return csv_path
 
 
 def main():
     args = parse_args()
-
-    # Device setup
-    if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(args.device)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     print(f"Using device: {device}")
 
-    # Determine output directory and checkpoint path
     output_dir = args.output_dir
-    if args.checkpoint is None:
-        args.checkpoint = os.path.join(output_dir, "best_model.pth")
     os.makedirs(output_dir, exist_ok=True)
+    best_checkpoint = args.checkpoint or os.path.join(output_dir, "best_model.pth")
+    best_logits_path = os.path.join(output_dir, "val_logits.npz")
+    bias_json_out = os.path.join(output_dir, "logit_bias_other.json")
 
-    # Load data
     data = load_data(args)
-    train_loader = data['train_loader']
-    valid_loader = data['valid_loader']
-    num_classes = data['num_classes']
-    class_names = data['class_names']
-    class_counts = data['class_counts']
-    weight_tensor = data['weight_tensor']
+    train_loader = data["train_loader"]
+    valid_loader = data["valid_loader"]
+    test_loader = data["test_loader"]
+    num_classes = data["num_classes"]
+    class_names = data["class_names"]
+    weight_tensor = data["weight_tensor"]
 
-    # Build model
     model = build_model(args, num_classes).to(device)
-    if model is None:
-        print("❌ Model build failed")
-        return
+    criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device) if args.weight_power != 0.0 else None)
 
-    # Compute class weights
-    criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device) if weight_tensor is not None else None)
-
-    # ==========================================
-    # EVAL-ONLY MODE
-    # ==========================================
     if args.eval_only:
-        print(f"=> Loading checkpoint from {args.checkpoint} for evaluation")
-        checkpoint = torch.load(args.checkpoint, weights_only=False, map_location=device)
+        checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
         model.load_state_dict(checkpoint["model_state"])
-        print(f"=> Loaded model with {sum(p.numel() for p in model.parameters() if p.requires_grad):,} trainable params")
+        valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
+            model, valid_loader, criterion, device, class_names, save_path=best_logits_path
+        )
+        print(f"Eval-only | ValidLoss={valid_loss:.4f} | ValidAcc={valid_acc:.4f} | ValidF1={valid_f1:.4f}")
+        print(valid_report)
 
-        # Validation - save logits
-        best_logits_path = os.path.join(output_dir, "val_logits.npz")
-        valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(
-            model, valid_loader, criterion, device, class_names,
-            save_path=best_logits_path)
-        print(f"Valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
-
-        # Optional: tune Other-class bias
         if args.tune_other_bias:
-            print()
-            print("=== Other-Class Bias Tuning ===")
-            output_json_path = os.path.join(output_dir, "logit_bias_other.json")
-            tune_other_bias(best_logits_path, class_names, output_json_path)
-            print()
-            print(f"Run with --logit-bias-json {output_json_path} to apply bias to predictions")
+            tune_other_bias(best_logits_path, class_names, bias_json_out)
 
-        # Generate predictions
-        model.eval()
-        all_preds = []
-        all_files = []
-
-        from PIL import Image
-        test_img_names = sorted([f for f in os.listdir(args.test_dir) if f.endswith('.png')])
-
-        class TestImageDatasetFN:
-            def __init__(self, folder, transform=None):
-                self.folder = folder
-                self.transform = transform
-                self.img_names = test_img_names
-            def __len__(self):
-                return len(self.img_names)
-            def __getitem__(self, idx):
-                img_name = self.img_names[idx]
-                img_path = os.path.join(self.folder, img_name)
-                image = Image.open(img_path).convert('RGB')
-                if self.transform:
-                    image = self.transform(image)
-                return image, img_name
-
-        test_transform = transforms.Compose([
-            transforms.Resize((args.img_size, args.img_size)),
-            transforms.ToTensor(),
-            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ])
-        test_dataset = TestImageDatasetFN(args.test_dir, test_transform)
-
-        with torch.no_grad():
-            for inputs, fnames in DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
-                                             num_workers=args.num_workers,
-                                             pin_memory=(device.type == "cuda")):
-                inputs = inputs.to(device)
-                with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
-                    outputs = model(inputs)
-                all_preds.extend(outputs.cpu().numpy())
-                all_files.extend(fnames)
-
-        # Apply logit bias adjustment if specified
-        if args.logit_bias_json is not None:
-            print(f"=> Applying logit bias from {args.logit_bias_json}")
-            all_preds = apply_logit_bias(np.array(all_preds), args.logit_bias_json, class_names)
-
-        class_order = class_names
-        df_data = [[fn] + list(p) for fn, p in zip(all_files, all_preds)]
-        import pandas as pd
-        df = pd.DataFrame(df_data, columns=["ImageName"] + class_order)
-        csv_path = os.path.join(output_dir, "captcha_predictions.csv")
-        df.to_csv(csv_path, index=False)
-        print(f"Saved predictions: {len(all_files)} images, shape {df.shape} -> {csv_path}")
-
-        print("\n=== SUMMARY ===")
-        print(f"  Model: {args.model} | Eval-only: yes | Checkpoint: {args.checkpoint}")
-        print(f"  Valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
-        print(f"  Predictions: {csv_path} (ImageName + {len(class_order)} class logits)")
-        if args.tune_other_bias:
-            print(f"  Bias JSON: {output_json_path}")
-        if args.logit_bias_json is not None:
-            print(f"  Logit bias adjustments applied from: {args.logit_bias_json}")
+        files, logits = predict_test(model, test_loader, device, args.tta_hflip, args.logit_bias_json, class_names)
+        save_predictions_csv(files, logits, class_names, output_dir)
         return
 
-    # ==========================================
-    # Training mode
-    # ==========================================
-    print(f"=> Training: {args.epochs} epochs, freeze-epochs={args.freeze_epochs}, patience={args.patience}")
+    # Phase 1: train fc only
+    set_resnet_trainable(model, freeze_backbone=True, unfreeze_layer3=False)
+    optimizer = build_optimizer(model, args, phase2=False)
+    scheduler = make_scheduler(optimizer, args.patience)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
-    # Build optimizer
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
-
-    # Scheduler
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5,
-                                                       patience=max(1, args.patience // 2))
-
-    # Early stopping
     best_valid_acc = 0.0
     epochs_without_improvement = 0
-    best_checkpoint = os.path.join(output_dir, "best_model.pth")
-    best_logits_path = os.path.join(output_dir, "val_logits.npz")
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda")) if device.type == "cuda" else None
-
-    # ==========================================
-    # Training Loop
-    # ==========================================
+    phase2_started = False
 
     for epoch in range(1, args.epochs + 1):
-        # Train
-        model.train()
-        train_loss = 0.0
-        train_correct = 0
-        train_total = 0
+        if epoch > args.freeze_epochs and not phase2_started:
+            print("=> Phase 2: Unfreezing backbone...")
+            set_resnet_trainable(model, freeze_backbone=False, unfreeze_layer3=args.unfreeze_layer3)
+            optimizer = build_optimizer(model, args, phase2=True)
+            scheduler = make_scheduler(optimizer, args.patience)
+            phase2_started = True
 
-        for inputs, labels in train_loader:
-            inputs, labels = inputs.to(device), labels.to(device)
-            optimizer.zero_grad()
-            with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
-                outputs = model(inputs)
-                loss = criterion(outputs, labels)
-            if scaler is not None and scaler.enabled:
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                loss.backward()
-                optimizer.step()
-
-            train_loss += loss.item()
-            _, predicted = outputs.max(1)
-            train_total += labels.size(0)
-            train_correct += predicted.eq(labels).sum().item()
-
-        train_loss /= len(train_loader)
-        train_acc = train_correct / train_total
-
-        # Validate - only save logits when we have a new best model
-        valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(
-            model, valid_loader, criterion, device, class_names)
-
-        # Step scheduler
+        train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, scaler)
+        valid_loss, valid_acc, valid_f1, _, _ = validate(model, valid_loader, criterion, device, class_names)
         scheduler.step(valid_acc)
 
-        print(f"Epoch {epoch:02d}/{args.epochs}: TrainLoss={train_loss:.4f}, TrainAcc={train_acc:.4f} | "
-              f"ValidLoss={valid_loss:.4f}, ValidAcc={valid_acc:.4f}, ValidF1={valid_f1:.4f}")
+        print(
+            f"Epoch {epoch:02d}/{args.epochs}: TrainLoss={train_loss:.4f}, TrainAcc={train_acc:.4f} | "
+            f"ValidLoss={valid_loss:.4f}, ValidAcc={valid_acc:.4f}, ValidF1={valid_f1:.4f}"
+        )
 
-        # Early stopping check and save best checkpoint + logits
         if valid_acc > best_valid_acc:
             best_valid_acc = valid_acc
             epochs_without_improvement = 0
-            torch.save({"epoch": epoch, "model_state": model.state_dict(),
-                        "optimizer_state": optimizer.state_dict(),
-                        "valid_acc": valid_acc}, best_checkpoint)
-            # Save logits alongside best checkpoint
-            validate(model, valid_loader, criterion, device, class_names,
-                     save_path=best_logits_path)
-            print("  → Saved best checkpoint and logits")
+            torch.save(
+                {"epoch": epoch, "model_state": model.state_dict(), "valid_acc": valid_acc},
+                best_checkpoint,
+            )
+            print("  -> Saved best checkpoint")
         else:
             epochs_without_improvement += 1
-            print(f"  ⏳ Patience: {epochs_without_improvement}/{args.patience}")
+            if epochs_without_improvement >= args.patience:
+                print(f"Early stopping at epoch {epoch}")
+                break
 
-        if epochs_without_improvement >= args.patience:
-            print(f"🛑 Early stopping at epoch {epoch}")
-            break
-
-    # ==========================================
-    # Load best checkpoint and final evaluate
-    # ==========================================
     checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
     model.load_state_dict(checkpoint["model_state"])
-
-    # Ensure all params require grad for final evaluation
-    for name, param in model.named_parameters():
-        param.requires_grad = True
-
-    # Final validation with best model - only save logits once at the end
-    valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(
-        model, valid_loader, criterion, device, class_names,
-        save_path=best_logits_path)
-
+    valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
+        model, valid_loader, criterion, device, class_names, save_path=best_logits_path
+    )
     print(f"\nBest valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
     print("\n=== Validation Classification Report ===")
     print(valid_report)
 
-    # ==========================================
-    # Generate Predictions
-    # ==========================================
-    model.eval()
-    all_preds = []
-    all_files = []
+    if args.tune_other_bias:
+        tune_other_bias(best_logits_path, class_names, bias_json_out)
 
-    from PIL import Image
-    test_img_names = sorted([f for f in os.listdir(args.test_dir) if f.endswith('.png')])
-
-    class TestImageDatasetFN:
-        def __init__(self, folder, transform=None):
-            self.folder = folder
-            self.transform = transform
-            self.img_names = test_img_names
-        def __len__(self):
-            return len(self.img_names)
-        def __getitem__(self, idx):
-            img_name = self.img_names[idx]
-            img_path = os.path.join(self.folder, img_name)
-            image = Image.open(img_path).convert('RGB')
-            if self.transform:
-                image = self.transform(image)
-            return image, img_name
-
-    test_transform = transforms.Compose([
-        transforms.Resize((args.img_size, args.img_size)),
-        transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-    ])
-    test_dataset = TestImageDatasetFN(args.test_dir, test_transform)
-
-    with torch.no_grad():
-        for inputs, fnames in DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
-                                         num_workers=args.num_workers,
-                                         pin_memory=(device.type == "cuda")):
-            inputs = inputs.to(device)
-            with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
-                outputs = model(inputs)
-            all_preds.extend(outputs.cpu().numpy())
-            all_files.extend(fnames)
-
-    # Apply logit bias adjustment if specified
-    if args.logit_bias_json is not None:
-        print(f"=> Applying logit bias from {args.logit_bias_json}")
-        all_preds = apply_logit_bias(np.array(all_preds), args.logit_bias_json, class_names)
-
-    class_order = class_names
-    df_data = [[fn] + list(p) for fn, p in zip(all_files, all_preds)]
-    import pandas as pd
-    df = pd.DataFrame(df_data, columns=["ImageName"] + class_order)
-    csv_path = os.path.join(output_dir, "captcha_predictions.csv")
-    df.to_csv(csv_path, index=False)
-    print(f"Saved predictions: {len(all_files)} images, shape {df.shape} -> {csv_path}")
-
-    print("\n=== SUMMARY ===")
-    print(f"  Stratified split: yes | Imbalance: weight-power={args.weight_power} | Model: {args.model}")
-    print(f"  Freeze-epochs: {args.freeze_epochs} | Unfreeze layer3: {args.unfreeze_layer3}")
-    print(f"  Best valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
-    print(f"  Logits saved: {os.path.basename(best_logits_path)}")
-    print(f"  Predictions: {csv_path} (ImageName + {len(class_order)} class logits)")
-    if args.logit_bias_json is not None:
-        print(f"  Logit bias adjustments applied from: {args.logit_bias_json}")
+    files, logits = predict_test(model, test_loader, device, args.tta_hflip, args.logit_bias_json, class_names)
+    save_predictions_csv(files, logits, class_names, output_dir)
 
 
 if __name__ == "__main__":
