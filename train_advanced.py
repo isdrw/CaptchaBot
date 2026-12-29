@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Advanced CAPTCHA Image Classification Training Script.
-Addresses: stratified split, class imbalance, transfer learning, differential LR, early stopping.
+Fixes: backbone_lr wiring, two-stage fine-tuning, AMP, validation metrics, imbalance options.
 """
 
 import argparse
@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, Dataset, Subset, SubsetRandomSampler, WeightedRandomSampler
+from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, models, transforms
 from torchvision.models import ResNet18_Weights
 from sklearn.model_selection import StratifiedShuffleSplit
@@ -39,13 +39,15 @@ def parse_args():
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--model", type=str, choices=["scratch", "resnet18"], default="resnet18")
     parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--lr", type=float, default=1e-3, help="Classifier LR")
-    parser.add_argument("--backbone-lr", type=float, default=1e-4, help="Backbone LR")
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--lr", type=float, default=1e-3, help="Classifier LR after unfreeze")
+    parser.add_argument("--backbone-lr", type=float, default=1e-4, help="Backbone LR after unfreeze")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--imbalance-mode", type=str, choices=["none", "weights"], default="weights")
+    parser.add_argument("--imbalance-mode", type=str, choices=["smoothed", "sqrt_inv", "none"], default="smoothed")
     parser.add_argument("--freq-smooth", type=float, default=0.1)
-    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--patience", type=int, default=7)
+    parser.add_argument("--freeze-epochs", type=int, default=2, help="Epochs to train only fc (head)")
+    parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze layer3 after freeze-epochs")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     return parser.parse_args()
@@ -76,59 +78,45 @@ def load_data(args):
     sss = StratifiedShuffleSplit(n_splits=1, test_size=0.2, random_state=args.seed)
     train_idx, valid_idx = next(sss.split(range(len(full_dataset)), targets))
 
-    # Apply transforms properly - train gets train_transform, val gets val_transform
+    # Apply transforms properly
     train_dataset = datasets.ImageFolder(args.data_dir, transform=train_transform)
     valid_dataset_orig = datasets.ImageFolder(args.data_dir, transform=val_transform)
     train_dataset = Subset(train_dataset, train_idx)
     valid_dataset = Subset(valid_dataset_orig, valid_idx)
 
-    # Class counts on training split only
-    train_targets = [targets[i] for i in train_idx]
-    class_counts = Counter(train_targets)
+    # Class counts from training split via bincount (fast, no iteration over loader)
+    all_train_targets = [targets[i] for i in train_idx]
+    class_counts = np.bincount(all_train_targets, minlength=12)
     print("=== Training Set Class Distribution ===")
     for i, cls in enumerate(class_names):
-        count = class_counts.get(i, 0)
-        pct = 100.0 * count / len(train_targets) if len(train_targets) > 0 else 0
+        count = int(class_counts[i])
+        pct = 100.0 * count / len(all_train_targets) if len(all_train_targets) > 0 else 0
         print(f"  {cls:12s}: {count:4d} images ({pct:5.1f}%)")
-    print(f"  Total training images: {len(train_targets)}")
+    print(f"  Total training images: {len(all_train_targets)}")
+
+    # Build class weights
+    if args.imbalance_mode == "smoothed":
+        weights = (args.freq_smooth + 1.0) / (class_counts + args.freq_smooth * 12)
+        weights = weights / weights.sum() * 12
+        print(f"=> Smoothed inverse freq weights (smooth={args.freq_smooth})")
+    elif args.imbalance_mode == "sqrt_inv":
+        weights = 1.0 / np.sqrt(class_counts + 1e-6)
+        weights = weights / weights.sum() * 12
+        print(f"=> sqrt(inverse freq weights)")
+    else:
+        weights = None
+        print("=> No class weighting")
 
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
                               num_workers=args.num_workers, pin_memory=True)
     valid_loader = DataLoader(valid_dataset, batch_size=args.batch_size, shuffle=False,
                               num_workers=args.num_workers, pin_memory=True)
 
-    # Test dataset
-    test_img_names = sorted([f for f in os.listdir(args.test_dir) if f.endswith('.png')])
-
-    class TestImageDataset(Dataset):
-        def __init__(self, folder, transform=None):
-            self.folder = folder
-            self.transform = transform
-            self.img_names = sorted([f for f in os.listdir(folder) if f.endswith('.png')])
-        def __len__(self):
-            return len(self.img_names)
-        def __getitem__(self, idx):
-            img_name = self.img_names[idx]
-            img_path = os.path.join(self.folder, img_name)
-            from PIL import Image
-            image = Image.open(img_path).convert('RGB')
-            if self.transform:
-                image = self.transform(image)
-            return image, img_name
-
-    test_transform = transforms.Compose([
-        transforms.Resize((args.img_size, args.img_size)),
-        transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-    ])
-    test_dataset = TestImageDataset(args.test_dir, transform=test_transform)
-    test_loader = DataLoader(test_dataset, batch_size=args.batch_size,
-                             shuffle=False, num_workers=args.num_workers, pin_memory=True)
-
     return {
-        'train_loader': train_loader, 'valid_loader': valid_loader, 'test_loader': test_loader,
-        'test_img_names': test_img_names, 'class_names': class_names, 'class_order': class_names,
-        'num_classes': len(class_names), 'train_dataset': train_dataset, 'valid_dataset': valid_dataset
+        'train_loader': train_loader, 'valid_loader': valid_loader,
+        'num_classes': len(class_names), 'class_names': class_names,
+        'class_counts': class_counts, 'train_dataset': train_dataset,
+        'valid_dataset': valid_dataset
     }
 
 
@@ -155,7 +143,7 @@ def build_model(args, num_classes):
         try:
             weights = ResNet18_Weights.DEFAULT
             model = models.resnet18(weights=weights)
-            # Freeze all layers except fc
+            # Initially freeze all except fc
             for name, param in model.named_parameters():
                 if 'fc' not in name:
                     param.requires_grad = False
@@ -181,22 +169,17 @@ def build_model(args, num_classes):
     return None
 
 
-def compute_class_weights(train_loader, num_classes, mode="weights", freq_smooth=0.1):
-    class_counts = np.zeros(num_classes, dtype=np.float64)
-    total = 0
-    for _, labels in train_loader:
-        for label in labels:
-            class_counts[label] += 1
-            total += 1
-    print("Class counts:", dict(enumerate(class_counts)))
-    if mode == "none":
-        print("=> No class weighting")
-        return None
-    weights = (freq_smooth + 1.0) / (class_counts + num_classes * freq_smooth)
-    weights = weights / weights.sum() * num_classes
-    weight_tensor = torch.tensor(weights, dtype=torch.float32)
-    print(f"=> Loss with smoothed inverse freq weights (smooth={freq_smooth})")
-    return weight_tensor
+def compute_class_weights_imbalance(class_counts, mode="smoothed", freq_smooth=0.1):
+    """Compute class weights from pre-counted class_counts array."""
+    if mode == "smoothed":
+        weights = (freq_smooth + 1.0) / (class_counts + freq_smooth * 12)
+        weights = weights / weights.sum() * 12
+    elif mode == "sqrt_inv":
+        weights = 1.0 / np.sqrt(class_counts + 1e-6)
+        weights = weights / weights.sum() * 12
+    else:
+        weights = None
+    return torch.tensor(weights, dtype=torch.float32) if weights is not None else None
 
 
 class AverageMeter:
@@ -213,125 +196,221 @@ class AverageMeter:
         self.avg = self.sum / self.count
 
 
-def train_one_epoch(model, loader, optimizer, criterion, device):
+def train_one_epoch(model, loader, optimizer, criterion, device, scaler, current_epoch=None, freeze_epochs=None):
     model.train()
     losses = AverageMeter()
     correct = 0
     total = 0
+
     for inputs, labels in loader:
         inputs, labels = inputs.to(device), labels.to(device)
+
         optimizer.zero_grad()
-        with torch.cuda.amp.autocast():
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
             outputs = model(inputs)
             loss = criterion(outputs, labels)
-        loss.backward()
-        optimizer.step()
+
+        if scaler is not None and scaler.enabled:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
+
         losses.update(loss.item(), inputs.size(0))
         _, predicted = outputs.max(1)
         total += labels.size(0)
         correct += predicted.eq(labels).sum().item()
+
     return losses.avg, correct / total
 
 
-@torch.no_grad()
-def validate(model, loader, criterion, device):
+def validate(model, loader, criterion, device, class_names):
     model.eval()
     losses = AverageMeter()
     correct = 0
     total = 0
     all_preds = []
     all_targets = []
-    for inputs, labels in loader:
-        inputs, labels = inputs.to(device), labels.to(device)
-        with torch.cuda.amp.autocast():
-            outputs = model(inputs)
-            loss = criterion(outputs, labels)
-        losses.update(loss.item(), inputs.size(0))
-        _, predicted = outputs.max(1)
-        total += labels.size(0)
-        correct += predicted.eq(labels).sum().item()
-        all_preds.extend(predicted.cpu().numpy())
-        all_targets.extend(labels.cpu().numpy())
+
+    with torch.no_grad():
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+            for inputs, labels in loader:
+                inputs, labels = inputs.to(device), labels.to(device)
+                outputs = model(inputs)
+                loss = criterion(outputs, labels)
+
+                losses.update(loss.item(), inputs.size(0))
+                _, predicted = outputs.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+                all_preds.extend(predicted.cpu().numpy())
+                all_targets.extend(labels.cpu().numpy())
+
     avg_loss = losses.avg
     avg_acc = correct / total
-    n_classes = len(set(all_targets)) if all_targets else 0
-    avg_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0) if n_classes > 1 else 0.0
-    # Create target names safely
-    n_classes_cnt = max(all_targets) + 1 if all_targets else 0
-    target_names = [f"cls_{i}" for i in range(n_classes_cnt)]
-    report = classification_report(all_targets, all_preds, target_names=target_names, zero_division=0)
-    cm = confusion_matrix(all_targets, all_preds) if all_targets else np.array([[0]])
+
+    n_classes = len(class_names)
+    target_labels = list(range(n_classes))
+    avg_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0) if len(set(all_targets)) > 1 else 0.0
+
+    report = classification_report(
+        all_targets, all_preds,
+        labels=target_labels,
+        target_names=class_names,
+        zero_division=0
+    )
+
+    cm = confusion_matrix(
+        all_targets, all_preds,
+        labels=target_labels
+    ) if all_targets else np.array([[0]])
+
     return avg_loss, avg_acc, avg_f1, report, cm
 
 
 def main():
     args = parse_args()
+
+    # Device setup
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(args.device)
     print(f"Using device: {device}")
-    print(f"Model: {args.model}, IMG_SIZE: {args.img_size}, Epochs: {args.epochs}")
-    print(f"Imbalance mode: {args.imbalance_mode}")
 
-    set_seed(args.seed)
+    # Load data
     data = load_data(args)
     train_loader = data['train_loader']
     valid_loader = data['valid_loader']
-    test_loader = data['test_loader']
     num_classes = data['num_classes']
     class_names = data['class_names']
+    class_counts = data['class_counts']
 
+    # Build model
     model = build_model(args, num_classes).to(device)
     if model is None:
         print("❌ Model build failed")
         return
 
-    weight_tensor = compute_class_weights(train_loader, num_classes, args.imbalance_mode, args.freq_smooth)
+    # ==========================================
+    # Phase 1: Freeze epochs - train only fc
+    # ==========================================
+    print(f"=> Phase 1: Freezing backbone, training only fc for {args.freeze_epochs} epochs")
+
+    # Set requires_grad: only fc initially
+    for name, param in model.named_parameters():
+        if 'fc' not in name:
+            param.requires_grad = False
+        else:
+            param.requires_grad = True
+
+    # Build optimizer with only fc params
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+
+    # Compute class weights
+    weight_tensor = compute_class_weights_imbalance(class_counts, args.imbalance_mode, args.freq_smooth)
     criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device) if weight_tensor is not None else None)
 
-    # Differential LR - group parameters that require grad
-    decay_params = []
-    no_decay_params = []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if "bn" in name or "bias" in name:
-            no_decay_params.append(param)
-        else:
-            decay_params.append(param)
-
-    optimizer = optim.AdamW([
-        {"params": decay_params, "lr": args.lr, "weight_decay": args.weight_decay},
-        {"params": no_decay_params, "lr": args.lr, "weight_decay": 0.0}
-    ])
-
+    # Scheduler
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5,
                                                        patience=args.patience // 2)
 
+    # Early stopping
     best_valid_acc = 0.0
     epochs_without_improvement = 0
     best_checkpoint = os.path.join(args.output_dir, "best_model.pth")
     os.makedirs(args.output_dir, exist_ok=True)
-    scaler = torch.cuda.amp.GradScaler() if device.type == "cuda" else None
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda")) if device.type == "cuda" else None
 
-    print(f"=== Training: {args.epochs} epochs, patience={args.patience} ===")
-    print(f"Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+    print(f"=> Training: {args.epochs} epochs, freeze-epochs={args.freeze_epochs}, patience={args.patience}")
+    print(f"  Trainable parameters: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
+
+    # ==========================================
+    # 6. Training Loop with Two-Stage Fine-Tuning
+    # ==========================================
 
     for epoch in range(1, args.epochs + 1):
-        train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device)
-        valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(model, valid_loader, criterion, device)
+        # --- Phase 1: Freeze backbone, train fc only ---
+        if epoch <= args.freeze_epochs:
+            # Ensure only fc is trainable (should already be set, but enforce)
+            for name, param in model.named_parameters():
+                if 'fc' not in name:
+                    param.requires_grad = False
+                else:
+                    param.requires_grad = True
 
+            # Rebuild optimizer with only fc params
+            trainable_params = [p for p in model.parameters() if p.requires_grad]
+            if len(trainable_params) > 0:
+                optimizer = optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+            else:
+                optimizer = optim.AdamW([{"params": model.fc.parameters(), "lr": args.lr, "weight_decay": args.weight_decay}])
+
+            train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, scaler,
+                                                     current_epoch=epoch, freeze_epochs=args.freeze_epochs)
+        else:
+            # --- Phase 2: Unfreeze and train full model ---
+            if epoch == args.freeze_epochs + 1:
+                print(f"=> Phase 2: Unfreezing backbone...")
+                # Unfreeze layer4
+                for name, param in model.named_parameters():
+                    if 'layer4' in name:
+                        param.requires_grad = True
+
+                # Optionally unfreeze layer3
+                if args.unfreeze_layer3:
+                    for name, param in model.named_parameters():
+                        if 'layer3' in name:
+                            param.requires_grad = True
+
+                # Rebuild optimizer with all trainable params and differential LR
+                decay_names = set()
+                no_decay_names = set()
+                fc_names = set()
+
+                for name, param in model.named_parameters():
+                    if not param.requires_grad:
+                        continue
+                    if "bn" in name or "bias" in name:
+                        no_decay_names.add(name)
+                    elif "fc" in name:
+                        fc_names.add(name)
+                    else:
+                        decay_names.add(name)
+
+                decay_params = [p for n, p in model.named_parameters() if n in decay_names]
+                no_decay_params = [p for n, p in model.named_parameters() if n in no_decay_names]
+                fc_params = [p for n, p in model.named_parameters() if n in fc_names]
+
+                optimizer = optim.AdamW([
+                    {"params": fc_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
+                    {"params": decay_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
+                    {"params": no_decay_params, "lr": args.backbone_lr, "weight_decay": 0.0}
+                ])
+
+                print(f"=>  Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,} "
+                      f"(fc={len(fc_names)}, decay={len(decay_names)}, no-decay={len(no_decay_names)})")
+
+            train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, scaler)
+
+        # --- Validation ---
+        valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(model, valid_loader, criterion, device, class_names)
+
+        # Step scheduler
         scheduler.step(valid_acc)
 
         print(f"Epoch {epoch:02d}/{args.epochs}: TrainLoss={train_loss:.4f}, TrainAcc={train_acc:.4f} | "
               f"ValidLoss={valid_loss:.4f}, ValidAcc={valid_acc:.4f}, ValidF1={valid_f1:.4f}")
 
+        # Early stopping check
         if valid_acc > best_valid_acc:
             best_valid_acc = valid_acc
             epochs_without_improvement = 0
             torch.save({"epoch": epoch, "model_state": model.state_dict(),
-                        "opt_state": optimizer.state_dict(),
+                        "optimizer_state": optimizer.state_dict(),
                         "valid_acc": valid_acc}, best_checkpoint)
             print("  → Saved best checkpoint")
         else:
@@ -342,24 +421,64 @@ def main():
             print(f"🛑 Early stopping at epoch {epoch}")
             break
 
-    # Load best and evaluate
+    # ==========================================
+    # 7. Load best checkpoint and final evaluate
+    # ==========================================
     checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
     model.load_state_dict(checkpoint["model_state"])
-    valid_loss, valid_acc, valid_f1, _, _ = validate(model, valid_loader, criterion, device)
-    print(f"\nBest valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
 
-    # Predictions
+    # Ensure all params require grad for final evaluation
+    for name, param in model.named_parameters():
+        param.requires_grad = True
+
+    valid_loss, valid_acc, valid_f1, valid_report, valid_cm = validate(model, valid_loader, criterion, device, class_names)
+
+    print(f"\nBest valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
+    print("\n=== Validation Classification Report ===")
+    print(valid_report)
+
+    # ==========================================
+    # 8. Generate Predictions
+    # ==========================================
     model.eval()
     all_preds = []
     all_files = []
+
+    # Create test dataset on the fly with deterministic sorted ordering
+    from PIL import Image
+    test_img_names = sorted([f for f in os.listdir(args.test_dir) if f.endswith('.png')])
+
+    class TestImageDatasetFN:
+        def __init__(self, folder, transform=None):
+            self.folder = folder
+            self.transform = transform
+            self.img_names = test_img_names
+        def __len__(self):
+            return len(self.img_names)
+        def __getitem__(self, idx):
+            img_name = self.img_names[idx]
+            img_path = os.path.join(self.folder, img_name)
+            image = Image.open(img_path).convert('RGB')
+            if self.transform:
+                image = self.transform(image)
+            return image, img_name
+
+    test_transform = transforms.Compose([
+        transforms.Resize((args.img_size, args.img_size)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    test_dataset = TestImageDatasetFN(args.test_dir, test_transform)
+
     with torch.no_grad():
-        for inputs, fnames in test_loader:
+        for inputs, fnames in DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False):
             inputs = inputs.to(device)
-            outputs = model(inputs)
+            with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+                outputs = model(inputs)
             all_preds.extend(outputs.cpu().numpy())
             all_files.extend(fnames)
 
-    class_order = data['class_order']
+    class_order = class_names
     df_data = [[fn] + list(p) for fn, p in zip(all_files, all_preds)]
     import pandas as pd
     df = pd.DataFrame(df_data, columns=["ImageName"] + class_order)
@@ -369,6 +488,7 @@ def main():
 
     print("\n=== SUMMARY ===")
     print(f"  Stratified split: yes | Imbalance: {args.imbalance_mode} | Model: {args.model}")
+    print(f"  Freeze-epochs: {args.freeze_epochs} | Unfreeze layer3: {args.unfreeze_layer3}")
     print(f"  Best valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
     print(f"  Predictions: prediction/captcha_predictions.csv (ImageName + {len(class_order)} class logits)")
 
