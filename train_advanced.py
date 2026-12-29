@@ -86,26 +86,13 @@ def load_data(args):
 
     # Class counts from training split via bincount (fast, no iteration over loader)
     all_train_targets = [targets[i] for i in train_idx]
-    class_counts = np.bincount(all_train_targets, minlength=12)
+    class_counts = np.bincount(all_train_targets, minlength=len(class_names))
     print("=== Training Set Class Distribution ===")
     for i, cls in enumerate(class_names):
         count = int(class_counts[i])
         pct = 100.0 * count / len(all_train_targets) if len(all_train_targets) > 0 else 0
         print(f"  {cls:12s}: {count:4d} images ({pct:5.1f}%)")
     print(f"  Total training images: {len(all_train_targets)}")
-
-    # Build class weights
-    if args.imbalance_mode == "smoothed":
-        weights = (args.freq_smooth + 1.0) / (class_counts + args.freq_smooth * 12)
-        weights = weights / weights.sum() * 12
-        print(f"=> Smoothed inverse freq weights (smooth={args.freq_smooth})")
-    elif args.imbalance_mode == "sqrt_inv":
-        weights = 1.0 / np.sqrt(class_counts + 1e-6)
-        weights = weights / weights.sum() * 12
-        print(f"=> sqrt(inverse freq weights)")
-    else:
-        weights = None
-        print("=> No class weighting")
 
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
                               num_workers=args.num_workers, pin_memory=True)
@@ -314,9 +301,9 @@ def main():
     weight_tensor = compute_class_weights_imbalance(class_counts, args.imbalance_mode, args.freq_smooth)
     criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device) if weight_tensor is not None else None)
 
-    # Scheduler
+    # Scheduler - created once, will be recreated in Phase 2 if needed
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5,
-                                                       patience=args.patience // 2)
+                                                       patience=max(1, args.patience // 2))
 
     # Early stopping
     best_valid_acc = 0.0
@@ -341,13 +328,6 @@ def main():
                     param.requires_grad = False
                 else:
                     param.requires_grad = True
-
-            # Rebuild optimizer with only fc params
-            trainable_params = [p for p in model.parameters() if p.requires_grad]
-            if len(trainable_params) > 0:
-                optimizer = optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
-            else:
-                optimizer = optim.AdamW([{"params": model.fc.parameters(), "lr": args.lr, "weight_decay": args.weight_decay}])
 
             train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, scaler,
                                                      current_epoch=epoch, freeze_epochs=args.freeze_epochs)
@@ -386,10 +366,14 @@ def main():
                 fc_params = [p for n, p in model.named_parameters() if n in fc_names]
 
                 optimizer = optim.AdamW([
-                    {"params": fc_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
+                    {"params": fc_params, "lr": args.lr, "weight_decay": args.weight_decay},
                     {"params": decay_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
                     {"params": no_decay_params, "lr": args.backbone_lr, "weight_decay": 0.0}
                 ])
+
+                # Recreate scheduler with new optimizer
+                scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5,
+                                                                   patience=max(1, args.patience // 2))
 
                 print(f"=>  Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,} "
                       f"(fc={len(fc_names)}, decay={len(decay_names)}, no-decay={len(no_decay_names)})")
@@ -471,7 +455,9 @@ def main():
     test_dataset = TestImageDatasetFN(args.test_dir, test_transform)
 
     with torch.no_grad():
-        for inputs, fnames in DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False):
+        for inputs, fnames in DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False,
+                                         num_workers=args.num_workers,
+                                         pin_memory=(device.type == "cuda")):
             inputs = inputs.to(device)
             with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
                 outputs = model(inputs)
