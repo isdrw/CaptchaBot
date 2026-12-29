@@ -4,7 +4,7 @@ Advanced CAPTCHA Image Classification Training Script.
 Includes: stratified split, aspect-preserving resize / native-res option,
 multi-backbone support, two-stage fine-tuning, differential LR, AMP,
 Mixup, label smoothing, class weighting, val logits saving, TTA hflip,
-bias tuning, and --eval-only mode.
+bias tuning, run metadata logging, and --eval-only mode.
 """
 
 import argparse
@@ -20,7 +20,6 @@ from sklearn.metrics import classification_report, confusion_matrix, f1_score
 from sklearn.model_selection import StratifiedShuffleSplit
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, models, transforms
@@ -31,6 +30,19 @@ def set_seed(seed: int = 42):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_arg == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "--device cuda was requested, but torch.cuda.is_available() is False. "
+                "Verify your CUDA PyTorch wheel and NVIDIA driver."
+            )
+        return torch.device("cuda")
+    return torch.device(device_arg)
 
 
 def parse_args():
@@ -63,12 +75,17 @@ def parse_args():
     parser.add_argument("--backbone-lr", type=float, default=1e-4, help="Backbone LR after unfreeze")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--patience", type=int, default=7)
+    parser.add_argument("--scheduler", type=str, choices=["plateau", "cosine"], default="plateau",
+                        help="LR schedule for Phase 2 (plateau or cosine)")
     parser.add_argument("--freeze-epochs", type=int, default=2, help="Epochs to train only head")
     parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze earlier backbone stage")
+    parser.add_argument("--unfreeze-all", action="store_true", help="Unfreeze the entire backbone in Phase 2")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--device", type=str, choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--tta-hflip", action="store_true", default=False,
-                        help="Test-time augmentation with horizontal flip averaging")
+                        help="Test-time augmentation with horizontal flip averaging on test set")
+    parser.add_argument("--val-tta-hflip", action="store_true", default=False,
+                        help="Also use horizontal-flip TTA during validation")
     parser.add_argument("--weight-power", type=float, default=0.5,
                         help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse")
     parser.add_argument("--label-smoothing", type=float, default=0.0,
@@ -159,7 +176,7 @@ def build_transforms(args):
     return transforms.Compose(train_ops), transforms.Compose(val_ops)
 
 
-def load_data(args):
+def load_data(args, device: torch.device):
     set_seed(args.seed)
     train_transform, val_transform = build_transforms(args)
 
@@ -197,7 +214,7 @@ def load_data(args):
         print(f"=> Power class weights (weight-power={power})")
 
     weight_tensor = torch.tensor(weights, dtype=torch.float32)
-    pin_mem = torch.cuda.is_available()
+    pin_mem = device.type == "cuda"
 
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size, shuffle=True,
@@ -281,16 +298,33 @@ def build_model(args, num_classes: int) -> nn.Module:
         return _scratch_cnn(num_classes)
 
 
-def set_backbone_trainable(model: nn.Module, freeze_backbone: bool, unfreeze_earlier: bool):
+def set_backbone_trainable(
+    model: nn.Module,
+    freeze_backbone: bool,
+    unfreeze_earlier: bool,
+    unfreeze_all: bool = False,
+):
     for name, param in model.named_parameters():
         if _is_head_param(name):
             param.requires_grad = True
         elif freeze_backbone:
             param.requires_grad = False
+        elif unfreeze_all:
+            param.requires_grad = True
         elif (
             "layer4" in name
             or "features.7" in name
-            or (unfreeze_earlier and ("layer3" in name or "features.6" in name or "features.5" in name))
+            or "features.8" in name
+            or (
+                unfreeze_earlier
+                and (
+                    "layer3" in name
+                    or "layer2" in name
+                    or "features.6" in name
+                    or "features.5" in name
+                    or "features.4" in name
+                )
+            )
         ):
             param.requires_grad = True
 
@@ -318,9 +352,13 @@ def build_optimizer(model: nn.Module, args, phase2: bool):
     ])
 
 
-def make_scheduler(optimizer, patience: int):
+def make_scheduler(optimizer, args, remaining_epochs: int):
+    if args.scheduler == "cosine":
+        return optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, remaining_epochs), eta_min=args.backbone_lr * 0.05
+        )
     return optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="max", factor=0.5, patience=max(1, patience // 2)
+        optimizer, mode="max", factor=0.5, patience=max(1, args.patience // 2)
     )
 
 
@@ -344,9 +382,11 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_a
     correct = 0
     total = 0
     use_amp = device.type == "cuda"
+    non_blocking = use_amp
 
     for inputs, labels in loader:
-        inputs, labels = inputs.to(device), labels.to(device)
+        inputs = inputs.to(device, non_blocking=non_blocking)
+        labels = labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad()
 
         use_mixup = mixup_alpha > 0.0 and inputs.size(0) > 1
@@ -382,19 +422,23 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_a
 
 
 @torch.no_grad()
-def validate(model, loader, criterion, device, class_names, save_path=None):
+def validate(model, loader, criterion, device, class_names, save_path=None, tta_hflip: bool = False):
     model.eval()
     losses = AverageMeter()
     correct = 0
     total = 0
     all_preds, all_targets, all_logits = [], [], []
     use_amp = device.type == "cuda"
+    non_blocking = use_amp
 
     for inputs, labels in loader:
-        inputs, labels = inputs.to(device), labels.to(device)
+        inputs = inputs.to(device, non_blocking=non_blocking)
+        labels = labels.to(device, non_blocking=non_blocking)
         with torch.amp.autocast(device.type, enabled=use_amp):
             outputs = model(inputs)
             loss = criterion(outputs, labels)
+            if tta_hflip:
+                outputs = 0.5 * (outputs + model(inputs.flip(3)))
 
         losses.update(loss.item(), inputs.size(0))
         _, predicted = outputs.max(1)
@@ -465,9 +509,10 @@ def predict_test(model, test_loader, device, tta_hflip: bool, bias_json: str | N
     model.eval()
     all_preds, all_files = [], []
     use_amp = device.type == "cuda"
+    non_blocking = use_amp
 
     for inputs, fnames in test_loader:
-        inputs = inputs.to(device)
+        inputs = inputs.to(device, non_blocking=non_blocking)
         with torch.amp.autocast(device.type, enabled=use_amp):
             outputs = model(inputs)
             if tta_hflip:
@@ -492,18 +537,33 @@ def save_predictions_csv(files, logits, class_names, output_dir: str) -> str:
     return csv_path
 
 
+def save_run_config(args, device: torch.device, output_dir: str):
+    config = vars(args).copy()
+    config["resolved_device"] = str(device)
+    if device.type == "cuda":
+        config["gpu_name"] = torch.cuda.get_device_name(0)
+    cfg_path = os.path.join(output_dir, "run_config.json")
+    with open(cfg_path, "w") as f:
+        json.dump(config, f, indent=2)
+
+
 def main():
     args = parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
-    print(f"Using device: {device}")
+    device = resolve_device(args.device)
+    if device.type == "cuda":
+        print(f"Using device: cuda ({torch.cuda.get_device_name(0)})")
+    else:
+        print("Using device: cpu")
 
     output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)
+    save_run_config(args, device, output_dir)
+
     best_checkpoint = args.checkpoint or os.path.join(output_dir, "best_model.pth")
     best_logits_path = os.path.join(output_dir, "val_logits.npz")
     bias_json_out = os.path.join(output_dir, "logit_bias_other.json")
 
-    data = load_data(args)
+    data = load_data(args, device)
     train_loader = data["train_loader"]
     valid_loader = data["valid_loader"]
     test_loader = data["test_loader"]
@@ -521,7 +581,8 @@ def main():
         checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
         model.load_state_dict(checkpoint["model_state"])
         valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
-            model, valid_loader, criterion, device, class_names, save_path=best_logits_path
+            model, valid_loader, criterion, device, class_names,
+            save_path=best_logits_path, tta_hflip=args.val_tta_hflip,
         )
         print(f"Eval-only | ValidLoss={valid_loss:.4f} | ValidAcc={valid_acc:.4f} | ValidF1={valid_f1:.4f}")
         print(valid_report)
@@ -533,9 +594,9 @@ def main():
         save_predictions_csv(files, logits, class_names, output_dir)
         return
 
-    set_backbone_trainable(model, freeze_backbone=True, unfreeze_earlier=False)
+    set_backbone_trainable(model, freeze_backbone=True, unfreeze_earlier=False, unfreeze_all=False)
     optimizer = build_optimizer(model, args, phase2=False)
-    scheduler = make_scheduler(optimizer, args.patience)
+    scheduler = make_scheduler(optimizer, args, remaining_epochs=max(1, args.freeze_epochs))
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_valid_acc = 0.0
@@ -546,17 +607,27 @@ def main():
     for epoch in range(1, args.epochs + 1):
         if epoch > args.freeze_epochs and not phase2_started:
             print("=> Phase 2: Unfreezing backbone...")
-            set_backbone_trainable(model, freeze_backbone=False, unfreeze_earlier=args.unfreeze_layer3)
+            set_backbone_trainable(
+                model,
+                freeze_backbone=False,
+                unfreeze_earlier=args.unfreeze_layer3,
+                unfreeze_all=args.unfreeze_all,
+            )
             optimizer = build_optimizer(model, args, phase2=True)
-            scheduler = make_scheduler(optimizer, args.patience)
+            scheduler = make_scheduler(optimizer, args, remaining_epochs=max(1, args.epochs - epoch + 1))
             phase2_started = True
 
         mixup_alpha = args.mixup_alpha if epoch <= int(args.epochs * args.mixup_stop_frac) else 0.0
         train_loss, train_acc = train_one_epoch(
             model, train_loader, optimizer, criterion, device, scaler, mixup_alpha=mixup_alpha
         )
-        valid_loss, valid_acc, valid_f1, _, _ = validate(model, valid_loader, criterion, device, class_names)
-        scheduler.step(valid_acc)
+        valid_loss, valid_acc, valid_f1, _, _ = validate(
+            model, valid_loader, criterion, device, class_names, tta_hflip=args.val_tta_hflip
+        )
+        if isinstance(scheduler, optim.lr_scheduler.ReduceLROnPlateau):
+            scheduler.step(valid_acc)
+        else:
+            scheduler.step()
 
         print(
             f"Epoch {epoch:02d}/{args.epochs}: TrainLoss={train_loss:.4f}, TrainAcc={train_acc:.4f} | "
@@ -585,7 +656,8 @@ def main():
         model.load_state_dict(best_state_dict)
 
     valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
-        model, valid_loader, criterion, device, class_names, save_path=best_logits_path
+        model, valid_loader, criterion, device, class_names,
+        save_path=best_logits_path, tta_hflip=args.val_tta_hflip,
     )
     print(f"\nBest valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
     print("\n=== Validation Classification Report ===")
