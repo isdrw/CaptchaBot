@@ -6,6 +6,7 @@ class weighting, val logits saving, TTA hflip, bias tuning, and --eval-only mode
 """
 
 import argparse
+import copy
 import json
 import os
 import random
@@ -37,6 +38,8 @@ def parse_args():
     parser.add_argument("--output-dir", type=str, default="prediction")
     parser.add_argument("--checkpoint", type=str, default=None,
                         help="Path to model checkpoint (default: <output-dir>/best_model.pth)")
+    parser.add_argument("--save-checkpoint", action="store_true", default=False,
+                        help="Write best_model.pth to disk (disabled by default to avoid large repo files)")
     parser.add_argument("--eval-only", action="store_true",
                         help="Run evaluation only without training")
     parser.add_argument("--batch-size", type=int, default=32)
@@ -432,6 +435,7 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_valid_acc = 0.0
+    best_state_dict = None
     epochs_without_improvement = 0
     phase2_started = False
 
@@ -455,19 +459,24 @@ def main():
         if valid_acc > best_valid_acc:
             best_valid_acc = valid_acc
             epochs_without_improvement = 0
-            torch.save(
-                {"epoch": epoch, "model_state": model.state_dict(), "valid_acc": valid_acc},
-                best_checkpoint,
-            )
-            print("  -> Saved best checkpoint")
+            best_state_dict = copy.deepcopy(model.state_dict())
+            if args.save_checkpoint:
+                torch.save(
+                    {"epoch": epoch, "model_state": best_state_dict, "valid_acc": valid_acc},
+                    best_checkpoint,
+                )
+                print(f"  -> Saved best checkpoint to {best_checkpoint}")
+            else:
+                print("  -> Updated best weights in memory (checkpoint not saved)")
         else:
             epochs_without_improvement += 1
             if epochs_without_improvement >= args.patience:
                 print(f"Early stopping at epoch {epoch}")
                 break
 
-    checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
-    model.load_state_dict(checkpoint["model_state"])
+    if best_state_dict is not None:
+        model.load_state_dict(best_state_dict)
+
     valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
         model, valid_loader, criterion, device, class_names, save_path=best_logits_path
     )
