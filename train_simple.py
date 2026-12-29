@@ -14,7 +14,7 @@ import pandas as pd
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {device}")
 
-# transforms
+# transforms with augmentation
 data_transform = transforms.Compose([
     transforms.Resize((120, 120)),
     transforms.ToTensor(),
@@ -36,26 +36,62 @@ train_subset, valid_subset = random_split(
     generator=torch.Generator().manual_seed(42)
 )
 
+# Enhanced training transforms with augmentation
+train_transform = transforms.Compose([
+    transforms.Resize((120, 120)),
+    # Random horizontal flip
+    transforms.RandomHorizontalFlip(p=0.5),
+    # Random rotation up to 15 degrees
+    transforms.RandomRotation(degrees=15),
+    # Color jitter for brightness, contrast, saturation
+    transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
+    # Gaussian blur
+    transforms.RandomApply([
+        transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0))
+    ], p=0.3),
+    # Random grayscale
+    transforms.RandomGrayscale(p=0.2),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+# Validation transforms - deterministic, no augmentation
+val_transform = transforms.Compose([
+    transforms.Resize((120, 120)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+])
+
+# Re-datasets with proper transforms
+train_dataset2 = datasets.ImageFolder(str(train_folder), transform=train_transform)
+valid_dataset = datasets.ImageFolder(str(train_folder), transform=val_transform)
+
 train_loader = DataLoader(train_subset, batch_size=32, shuffle=True)
 valid_loader = DataLoader(valid_subset, batch_size=32, shuffle=False)
 
-# Simple CNN model
-class SimpleCNN(nn.Module):
+# Better CNN model with BatchNorm and Dropout
+class ImprovedCNN(nn.Module):
     def __init__(self, num_classes=12):
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(3, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
             nn.ReLU(),
             nn.MaxPool2d(2),
+            nn.Dropout2d(0.25),
             nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(64),
             nn.ReLU(),
             nn.MaxPool2d(2),
+            nn.Dropout2d(0.25),
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(64 * 30 * 30, 128),
+            nn.Linear(64 * 30 * 30, 256),
+            nn.BatchNorm1d(256),
             nn.ReLU(),
-            nn.Linear(128, num_classes)
+            nn.Dropout(0.5),
+            nn.Linear(256, num_classes)
         )
     
     def forward(self, x):
@@ -63,15 +99,24 @@ class SimpleCNN(nn.Module):
         x = self.classifier(x)
         return x
 
-model = SimpleCNN(num_classes=12).to(device)
+model = ImprovedCNN(num_classes=12).to(device)
 print(model)
 
-# Loss and optimizer
+# Loss and optimizer with weight decay (L2 regularization)
 criterion = nn.CrossEntropyLoss()
-optimizer = optim.Adam(model.parameters(), lr=0.001)
+optimizer = optim.AdamW(model.parameters(), lr=0.001, weight_decay=1e-4)
 
-# Train for 5 epochs
-num_epochs = 5
+# Learning rate scheduler - reduce when validation plateaus
+scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer, mode='max', factor=0.5, patience=2, 
+)
+
+# Train for 10 epochs with early stopping potential
+num_epochs = 10
+best_valid_acc = 0.0
+patience = 5
+epochs_without_improvement = 0
+
 for epoch in range(num_epochs):
     # Training
     model.train()
@@ -115,9 +160,31 @@ for epoch in range(num_epochs):
     valid_acc = valid_correct / valid_total
     valid_loss = valid_loss / len(valid_loader)
     
+    # Step the scheduler
+    scheduler.step(valid_acc)
+    
     print(f"Epoch {epoch+1}/{num_epochs}")
     print(f"  Train Loss: {train_loss:.4f}, Train Acc: {train_acc:.4f}")
     print(f"  Valid Loss: {valid_loss:.4f}, Valid Acc: {valid_acc:.4f}")
+    print(f"  LR: {optimizer.param_groups[0]['lr']:.6f}")
+    
+    # Early stopping check
+    if valid_acc > best_valid_acc:
+        best_valid_acc = valid_acc
+        epochs_without_improvement = 0
+        # Save best model
+        torch.save(model.state_dict(), "best_captcha_model.pth")
+        print(f"  -> New best model saved! (valid acc: {best_valid_acc:.4f})")
+    else:
+        epochs_without_improvement += 1
+        print(f"  -> No improvement. Patience: {epochs_without_improvement}/{patience}")
+        
+    if epochs_without_improvement >= patience:
+        print(f"Early stopping triggered after {epoch+1} epochs")
+        break
+
+# Load best model weights
+model.load_state_dict(torch.load("best_captcha_model.pth", weights_only=True))
 
 # Get predictions on training subset for metrics
 model.eval()
@@ -139,16 +206,10 @@ print("\nClassification Report:")
 target_names = train_dataset.classes
 print(classification_report(all_labels, all_preds, target_names=target_names))
 
-# Predict on test set - test data has no class folders, just images
+# Predict on test set
 test_folder = pathlib.Path("data/test/test_data/test")
-# Use ImageFolder but from the parent directory with no target class
-# Actually, let's just load images directly
-from torchvision import datasets
-# Test set has images without class folders - use a custom approach
-test_image_files = sorted([f for f in os.listdir(test_folder) if f.endswith('.png')])
-print(f"Test image files: {len(test_image_files)}")
+from PIL import Image
 
-# Create a simple dataset for test images
 class TestImageDataset(torch.utils.data.Dataset):
     def __init__(self, folder, transform=None):
         self.folder = folder
@@ -164,11 +225,11 @@ class TestImageDataset(torch.utils.data.Dataset):
             image = self.transform(image)
         return image, img_name
 
-# Need to import Image
-from PIL import Image
-
-test_dataset = TestImageDataset(test_folder, transform=data_transform)
+test_dataset = TestImageDataset(test_folder, transform=val_transform)
 test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
+
+# Get class order from training
+class_order = ['Bicycle', 'Bridge', 'Bus', 'Car', 'Chimney', 'Crosswalk', 'Hydrant', 'Motorcycle', 'Other', 'Palm', 'Stair', 'Traffic Light']
 
 all_test_preds = []
 all_test_files = []
@@ -176,22 +237,26 @@ with torch.no_grad():
     for inputs, fnames in test_loader:
         inputs = inputs.to(device)
         outputs = model(inputs)
-        # Get softmax probabilities
-        probabilities = nn.functional.softmax(outputs, dim=1)
-        all_test_preds.extend(probabilities.cpu().numpy())
+        # Output logits (raw, unrestricted values - matching DummyPrediction.csv format)
+        all_test_preds.extend(outputs.cpu().numpy())
         all_test_files.extend(fnames)
 
-classes = test_dataset.classes if hasattr(test_dataset, 'classes') else [f"cls_{i}" for i in range(12)]
-# Use the original class names
-class_names = train_dataset.classes
+df_data = []
+for i, fname in enumerate(all_test_files):
+    row = [fname] + list(all_test_preds[i])
+    df_data.append(row)
 
-df = pd.DataFrame(
-    [pred for pred in all_test_preds],
-    columns=[f"prob_{c}" for c in class_names]
-)
-df.insert(0, "ImageName", all_test_files)
+columns = ['ImageName'] + class_order
+df = pd.DataFrame(df_data, columns=columns)
 
 os.makedirs("prediction", exist_ok=True)
 df.to_csv("prediction/captcha_predictions.csv", index=False)
 print(f"\nSaved predictions to prediction/captcha_predictions.csv")
 print(f"Shape: {df.shape}")
+print("\nFirst few rows:")
+print(df.head(3).to_string())
+
+# Clean up model file
+if os.path.exists("best_captcha_model.pth"):
+    os.remove("best_captcha_model.pth")
+    print("\nCleaned up best_captcha_model.pth")
