@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 Advanced CAPTCHA Image Classification Training Script.
-Includes: stratified split, two-stage fine-tuning, differential LR, AMP,
-class weighting, val logits saving, TTA hflip, bias tuning, and --eval-only mode.
+Includes: stratified split, aspect-preserving resize / native-res option,
+multi-backbone support, two-stage fine-tuning, differential LR, AMP,
+Mixup, label smoothing, class weighting, val logits saving, TTA hflip,
+bias tuning, and --eval-only mode.
 """
 
 import argparse
@@ -13,15 +15,15 @@ import random
 
 import numpy as np
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageOps
 from sklearn.metrics import classification_report, confusion_matrix, f1_score
 from sklearn.model_selection import StratifiedShuffleSplit
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, models, transforms
-from torchvision.models import ResNet18_Weights
 
 
 def set_seed(seed: int = 42):
@@ -44,15 +46,25 @@ def parse_args():
                         help="Run evaluation only without training")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--model", type=str, choices=["scratch", "resnet18"], default="resnet18")
-    parser.add_argument("--img-size", type=int, default=224)
+    parser.add_argument(
+        "--model",
+        type=str,
+        choices=["scratch", "resnet18", "resnet34", "resnet50", "convnext_tiny", "efficientnet_b2"],
+        default="resnet18",
+    )
+    parser.add_argument("--img-size", type=int, default=224,
+                        help="Target size when not using --native-res (e.g. 224, 288, 384)")
+    parser.add_argument("--native-res", action="store_true", default=False,
+                        help="Keep original image dimensions without resizing (use --batch-size 1 if sizes vary)")
+    parser.add_argument("--resize-mode", type=str, choices=["pad", "stretch", "shortest"], default="pad",
+                        help="How to resize to --img-size: pad (letterbox), stretch, or shortest-edge")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--lr", type=float, default=1e-3, help="Classifier LR")
     parser.add_argument("--backbone-lr", type=float, default=1e-4, help="Backbone LR after unfreeze")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--patience", type=int, default=7)
-    parser.add_argument("--freeze-epochs", type=int, default=2, help="Epochs to train only fc (head)")
-    parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze layer3 after freeze-epochs")
+    parser.add_argument("--freeze-epochs", type=int, default=2, help="Epochs to train only head")
+    parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze earlier backbone stage")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--tta-hflip", action="store_true", default=False,
@@ -61,11 +73,39 @@ def parse_args():
                         help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse")
     parser.add_argument("--label-smoothing", type=float, default=0.0,
                         help="Label smoothing epsilon for CrossEntropyLoss (0.0=none)")
+    parser.add_argument("--mixup-alpha", type=float, default=0.0,
+                        help="Mixup Beta alpha (>0 enables Mixup during training)")
+    parser.add_argument("--mixup-stop-frac", type=float, default=0.85,
+                        help="Stop Mixup after this fraction of total epochs")
+    parser.add_argument("--random-erasing", type=float, default=0.0,
+                        help="Probability of RandomErasing on training tensors (0.0=off)")
     parser.add_argument("--logit-bias-json", type=str, default=None,
                         help="Path to JSON with per-class logit bias adjustments (applied to test preds)")
     parser.add_argument("--tune-other-bias", action="store_true",
                         help="Grid-search Other-class bias offset and write logit-bias JSON")
     return parser.parse_args()
+
+
+class LetterboxPad:
+    """Resize preserving aspect ratio and pad to (size, size)."""
+
+    def __init__(self, size: int, fill=(0, 0, 0)):
+        self.size = size
+        self.fill = fill
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        w, h = img.size
+        if w == 0 or h == 0:
+            return img.resize((self.size, self.size))
+        scale = self.size / max(w, h)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        pad_left = (self.size - new_w) // 2
+        pad_top = (self.size - new_h) // 2
+        pad_right = self.size - new_w - pad_left
+        pad_bottom = self.size - new_h - pad_top
+        return ImageOps.expand(resized, border=(pad_left, pad_top, pad_right, pad_bottom), fill=self.fill)
 
 
 class TestImageDataset(Dataset):
@@ -86,27 +126,50 @@ class TestImageDataset(Dataset):
         return image, img_name
 
 
+def build_transforms(args):
+    train_ops = []
+    val_ops = []
+
+    if not args.native_res:
+        if args.resize_mode == "pad":
+            train_ops.append(LetterboxPad(args.img_size))
+            val_ops.append(LetterboxPad(args.img_size))
+        elif args.resize_mode == "shortest":
+            train_ops.append(transforms.Resize(args.img_size))
+            val_ops.append(transforms.Resize(args.img_size))
+        else:
+            train_ops.append(transforms.Resize((args.img_size, args.img_size)))
+            val_ops.append(transforms.Resize((args.img_size, args.img_size)))
+
+    train_ops.extend([
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.RandomRotation(degrees=10),
+        transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.03),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+    if args.random_erasing > 0.0:
+        train_ops.append(transforms.RandomErasing(p=args.random_erasing, scale=(0.02, 0.15)))
+
+    val_ops.extend([
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+    ])
+
+    return transforms.Compose(train_ops), transforms.Compose(val_ops)
+
+
 def load_data(args):
     set_seed(args.seed)
-
-    train_transform = transforms.Compose([
-        transforms.Resize((args.img_size, args.img_size)),
-        transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomRotation(degrees=15),
-        transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
-        transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-    ])
-    val_transform = transforms.Compose([
-        transforms.Resize((args.img_size, args.img_size)),
-        transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-    ])
+    train_transform, val_transform = build_transforms(args)
 
     full_dataset = datasets.ImageFolder(args.data_dir)
     class_names = full_dataset.classes
     num_classes = len(class_names)
     assert num_classes == 12, f"Expected 12 classes, got {num_classes}"
+
+    if args.native_res and args.batch_size > 1:
+        print("Warning: --native-res with --batch-size > 1 can fail if images have different sizes.")
 
     targets = [label for _, label in full_dataset.samples]
     sss = StratifiedShuffleSplit(n_splits=1, test_size=0.2, random_state=args.seed)
@@ -157,7 +220,6 @@ def load_data(args):
         "test_loader": test_loader,
         "num_classes": num_classes,
         "class_names": class_names,
-        "class_counts": class_counts,
         "weight_tensor": weight_tensor,
     }
 
@@ -179,53 +241,78 @@ def _scratch_cnn(num_classes: int) -> nn.Module:
     return model
 
 
+def _is_head_param(name: str) -> bool:
+    return name.startswith(("fc.", "classifier."))
+
+
 def build_model(args, num_classes: int) -> nn.Module:
-    if args.model == "scratch":
+    arch = args.model
+    if arch == "scratch":
         print("=> Building scratch CNN...")
         return _scratch_cnn(num_classes)
 
-    print("=> Building ResNet18 with ImageNet weights...")
+    print(f"=> Building {arch} with pretrained weights...")
     try:
-        model = models.resnet18(weights=ResNet18_Weights.DEFAULT)
+        if arch == "resnet18":
+            model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+            model.fc = nn.Linear(model.fc.in_features, num_classes)
+        elif arch == "resnet34":
+            model = models.resnet34(weights=models.ResNet34_Weights.DEFAULT)
+            model.fc = nn.Linear(model.fc.in_features, num_classes)
+        elif arch == "resnet50":
+            model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+            model.fc = nn.Linear(model.fc.in_features, num_classes)
+        elif arch == "convnext_tiny":
+            model = models.convnext_tiny(weights=models.ConvNeXt_Tiny_Weights.DEFAULT)
+            in_f = model.classifier[-1].in_features
+            model.classifier[-1] = nn.Linear(in_f, num_classes)
+        elif arch == "efficientnet_b2":
+            model = models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.DEFAULT)
+            in_f = model.classifier[-1].in_features
+            model.classifier[-1] = nn.Linear(in_f, num_classes)
+        else:
+            return _scratch_cnn(num_classes)
+
         for name, param in model.named_parameters():
-            param.requires_grad = "fc" in name
-        model.fc = nn.Linear(model.fc.in_features, num_classes)
+            param.requires_grad = _is_head_param(name)
         return model
     except Exception as exc:
-        print(f"Failed ImageNet weights: {exc}, falling back to scratch CNN")
+        print(f"Failed pretrained weights for {arch}: {exc}, falling back to scratch CNN")
         return _scratch_cnn(num_classes)
 
 
-def set_resnet_trainable(model: nn.Module, freeze_backbone: bool, unfreeze_layer3: bool):
-    if not hasattr(model, "fc"):
-        return
+def set_backbone_trainable(model: nn.Module, freeze_backbone: bool, unfreeze_earlier: bool):
     for name, param in model.named_parameters():
-        if "fc" in name:
+        if _is_head_param(name):
             param.requires_grad = True
         elif freeze_backbone:
             param.requires_grad = False
-        elif "layer4" in name or (unfreeze_layer3 and "layer3" in name):
+        elif (
+            "layer4" in name
+            or "features.7" in name
+            or (unfreeze_earlier and ("layer3" in name or "features.6" in name or "features.5" in name))
+        ):
             param.requires_grad = True
 
 
 def build_optimizer(model: nn.Module, args, phase2: bool):
-    if not phase2 or not hasattr(model, "fc"):
+    if not phase2:
         trainable = [p for p in model.parameters() if p.requires_grad]
         return optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
 
-    fc_params, decay_params, no_decay_params = [], [], []
+    head_params, decay_params, no_decay_params = [], [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if "fc" in name:
-            fc_params.append(param)
-        elif "bn" in name or "bias" in name:
+        if _is_head_param(name):
+            head_params.append(param)
+        elif "bn" in name or "norm" in name or "bias" in name:
             no_decay_params.append(param)
         else:
             decay_params.append(param)
 
     return optim.AdamW([
-        {"params": fc_params, "lr": args.lr, "weight_decay": args.weight_decay},
+        {"params": head_params, "lr": args.lr, "weight_decay": args.weight_decay},
         {"params": decay_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
         {"params": no_decay_params, "lr": args.backbone_lr, "weight_decay": 0.0},
     ])
@@ -251,7 +338,7 @@ class AverageMeter:
         self.avg = self.sum / self.count
 
 
-def train_one_epoch(model, loader, optimizer, criterion, device, scaler):
+def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_alpha: float = 0.0):
     model.train()
     losses = AverageMeter()
     correct = 0
@@ -261,9 +348,22 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler):
     for inputs, labels in loader:
         inputs, labels = inputs.to(device), labels.to(device)
         optimizer.zero_grad()
+
+        use_mixup = mixup_alpha > 0.0 and inputs.size(0) > 1
+        if use_mixup:
+            lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+            perm = torch.randperm(inputs.size(0), device=device)
+            mixed_inputs = lam * inputs + (1.0 - lam) * inputs[perm]
+            labels_a, labels_b = labels, labels[perm]
+        else:
+            mixed_inputs = inputs
+
         with torch.amp.autocast(device.type, enabled=use_amp):
-            outputs = model(inputs)
-            loss = criterion(outputs, labels)
+            outputs = model(mixed_inputs)
+            if use_mixup:
+                loss = lam * criterion(outputs, labels_a) + (1.0 - lam) * criterion(outputs, labels_b)
+            else:
+                loss = criterion(outputs, labels)
 
         if scaler is not None and scaler.is_enabled():
             scaler.scale(loss).backward()
@@ -412,7 +512,10 @@ def main():
     weight_tensor = data["weight_tensor"]
 
     model = build_model(args, num_classes).to(device)
-    criterion = nn.CrossEntropyLoss(weight=weight_tensor.to(device) if args.weight_power != 0.0 else None)
+    criterion = nn.CrossEntropyLoss(
+        weight=weight_tensor.to(device) if args.weight_power != 0.0 else None,
+        label_smoothing=args.label_smoothing,
+    )
 
     if args.eval_only:
         checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
@@ -430,8 +533,7 @@ def main():
         save_predictions_csv(files, logits, class_names, output_dir)
         return
 
-    # Phase 1: train fc only
-    set_resnet_trainable(model, freeze_backbone=True, unfreeze_layer3=False)
+    set_backbone_trainable(model, freeze_backbone=True, unfreeze_earlier=False)
     optimizer = build_optimizer(model, args, phase2=False)
     scheduler = make_scheduler(optimizer, args.patience)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
@@ -444,12 +546,15 @@ def main():
     for epoch in range(1, args.epochs + 1):
         if epoch > args.freeze_epochs and not phase2_started:
             print("=> Phase 2: Unfreezing backbone...")
-            set_resnet_trainable(model, freeze_backbone=False, unfreeze_layer3=args.unfreeze_layer3)
+            set_backbone_trainable(model, freeze_backbone=False, unfreeze_earlier=args.unfreeze_layer3)
             optimizer = build_optimizer(model, args, phase2=True)
             scheduler = make_scheduler(optimizer, args.patience)
             phase2_started = True
 
-        train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, scaler)
+        mixup_alpha = args.mixup_alpha if epoch <= int(args.epochs * args.mixup_stop_frac) else 0.0
+        train_loss, train_acc = train_one_epoch(
+            model, train_loader, optimizer, criterion, device, scaler, mixup_alpha=mixup_alpha
+        )
         valid_loss, valid_acc, valid_f1, _, _ = validate(model, valid_loader, criterion, device, class_names)
         scheduler.step(valid_acc)
 
