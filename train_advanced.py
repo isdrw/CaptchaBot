@@ -61,7 +61,7 @@ def parse_args():
     parser.add_argument(
         "--model",
         type=str,
-        choices=["scratch", "resnet18", "resnet34", "resnet50", "convnext_tiny", "efficientnet_b2"],
+        choices=["scratch", "resnet18", "resnet34", "resnet50", "convnext_tiny", "convnext_base", "efficientnet_b2"],
         default="resnet18",
     )
     parser.add_argument("--img-size", type=int, default=224,
@@ -281,6 +281,10 @@ def build_model(args, num_classes: int) -> nn.Module:
             model.fc = nn.Linear(model.fc.in_features, num_classes)
         elif arch == "convnext_tiny":
             model = models.convnext_tiny(weights=models.ConvNeXt_Tiny_Weights.DEFAULT)
+            in_f = model.classifier[-1].in_features
+            model.classifier[-1] = nn.Linear(in_f, num_classes)
+        elif arch == "convnext_base":
+            model = models.convnext_base(weights=models.ConvNeXt_Base_Weights.DEFAULT)
             in_f = model.classifier[-1].in_features
             model.classifier[-1] = nn.Linear(in_f, num_classes)
         elif arch == "efficientnet_b2":
