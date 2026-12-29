@@ -59,6 +59,8 @@ def parse_args():
                         help="Test-time augmentation with horizontal flip averaging")
     parser.add_argument("--weight-power", type=float, default=0.5,
                         help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse")
+    parser.add_argument("--label-smoothing", type=float, default=0.0,
+                        help="Label smoothing epsilon for CrossEntropyLoss (0.0=none)")
     parser.add_argument("--logit-bias-json", type=str, default=None,
                         help="Path to JSON with per-class logit bias adjustments (applied to test preds)")
     parser.add_argument("--tune-other-bias", action="store_true",
