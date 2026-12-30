@@ -1,0 +1,24 @@
+{
+  "mode": "val_acc",
+  "temp_scaling": true,
+  "weights": {
+    "runs/vit_b16_384": 0.5,
+    "runs/convnext_base_384": 0.5
+  },
+  "ensemble_val_acc": 0.8483333333333334,
+  "ensemble_val_macro_f1": 0.8296944775311434,
+  "runs": [
+    {
+      "run_dir": "runs/vit_b16_384",
+      "val_acc": 0.8483333333333334,
+      "val_macro_f1": 0.8296944775311434,
+      "temperature": 0.9994392947488846
+    },
+    {
+      "run_dir": "runs/convnext_base_384",
+      "val_acc": 0.8483333333333334,
+      "val_macro_f1": 0.8296944775311434,
+      "temperature": 0.9994392947488846
+    }
+  ]
+}
