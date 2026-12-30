@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Advanced CAPTCHA Image Classification Training Script.
+Advanced CAPTCHA Image Classification Training & Ensembling Script.
 Includes: stratified split, aspect-preserving resize / native-res option,
 multi-backbone support, two-stage fine-tuning, differential LR, AMP,
 Mixup, label smoothing, class weighting, val logits saving, TTA hflip,
-bias tuning, run metadata logging, and --eval-only mode.
+bias tuning, run metadata logging, --eval-only, and --ensemble-only mode.
 """
 
 import argparse
@@ -46,7 +46,7 @@ def resolve_device(device_arg: str) -> torch.device:
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="CAPTCHA Trainer")
+    parser = argparse.ArgumentParser(description="CAPTCHA Trainer & Ensembler")
     parser.add_argument("--data-dir", type=str, default="data/train_val/train_val_data")
     parser.add_argument("--test-dir", type=str, default="data/test/test_data/test")
     parser.add_argument("--output-dir", type=str, default="prediction")
@@ -56,12 +56,26 @@ def parse_args():
                         help="Write best_model.pth to disk (disabled by default to avoid large repo files)")
     parser.add_argument("--eval-only", action="store_true",
                         help="Run evaluation only without training")
+    parser.add_argument("--ensemble-only", action="store_true", default=False,
+                        help="Blend saved val_logits.npz and captcha_predictions.csv from --ensemble-dirs")
+    parser.add_argument("--ensemble-dirs", nargs="+", default=None,
+                        help="List of run directories containing val_logits.npz and captcha_predictions.csv")
+    parser.add_argument("--ensemble-weights", type=float, nargs="+", default=None,
+                        help="Optional explicit weights matching --ensemble-dirs")
+    parser.add_argument("--ensemble-mode", type=str, choices=["uniform", "val_acc", "val_f1"], default="val_acc",
+                        help="Automatic weighting scheme when --ensemble-weights is not provided")
+    parser.add_argument("--ensemble-temp-scale", action="store_true", default=False,
+                        help="Fit per-model temperature scaling on val_logits.npz before blending")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument(
         "--model",
         type=str,
-        choices=["scratch", "resnet18", "resnet34", "resnet50", "convnext_tiny", "convnext_base", "efficientnet_b2"],
+        choices=[
+            "scratch", "resnet18", "resnet34", "resnet50",
+            "convnext_tiny", "convnext_base", "convnext_large", "efficientnet_b2",
+            "vit_b_16",
+        ],
         default="resnet18",
     )
     parser.add_argument("--img-size", type=int, default=224,
@@ -259,7 +273,7 @@ def _scratch_cnn(num_classes: int) -> nn.Module:
 
 
 def _is_head_param(name: str) -> bool:
-    return name.startswith(("fc.", "classifier."))
+    return name.startswith(("fc.", "classifier.", "heads."))
 
 
 def build_model(args, num_classes: int) -> nn.Module:
@@ -287,6 +301,13 @@ def build_model(args, num_classes: int) -> nn.Module:
             model = models.convnext_base(weights=models.ConvNeXt_Base_Weights.DEFAULT)
             in_f = model.classifier[-1].in_features
             model.classifier[-1] = nn.Linear(in_f, num_classes)
+        elif arch == "convnext_large":
+            model = models.convnext_large(weights=models.ConvNeXt_Large_Weights.DEFAULT)
+            in_f = model.classifier[-1].in_features
+        elif arch == "vit_b_16":
+            model = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_SWAG_E2E_V1)
+            # Replace the head for 12 classes
+            model.heads.head = nn.Linear(model.heads.head.in_features, num_classes)
         elif arch == "efficientnet_b2":
             model = models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.DEFAULT)
             in_f = model.classifier[-1].in_features
@@ -508,6 +529,157 @@ def tune_other_bias(val_logits_path: str, class_names: list[str], output_json_pa
     return best_bias
 
 
+def fit_temperature(logits: np.ndarray, targets: np.ndarray) -> float:
+    """Fit scalar temperature T > 0 to minimize validation NLL."""
+    logits_t = torch.tensor(logits, dtype=torch.float64)
+    targets_t = torch.tensor(targets, dtype=torch.long)
+    log_temp = torch.zeros(1, dtype=torch.float64, requires_grad=True)
+    optimizer = torch.optim.LBFGS([log_temp], lr=0.1, max_iter=50)
+    criterion = nn.CrossEntropyLoss()
+
+    def closure():
+        optimizer.zero_grad()
+        temp = torch.exp(log_temp).clamp(min=0.05, max=10.0)
+        loss = criterion(logits_t / temp, targets_t)
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    return float(torch.exp(log_temp).clamp(min=0.05, max=10.0).item())
+
+
+def run_ensemble(args, output_dir: str):
+    if not args.ensemble_dirs or len(args.ensemble_dirs) < 2:
+        raise ValueError("--ensemble-only requires at least 2 directories in --ensemble-dirs.")
+
+    val_logits_list = []
+    test_logits_list = []
+    ref_targets = None
+    ref_classes = None
+    ref_files = None
+    per_run_stats = []
+
+    for run_dir in args.ensemble_dirs:
+        val_path = os.path.join(run_dir, "val_logits.npz")
+        csv_path = os.path.join(run_dir, "captcha_predictions.csv")
+        if not os.path.exists(val_path):
+            raise FileNotFoundError(f"Missing val_logits.npz in {run_dir}")
+        if not os.path.exists(csv_path):
+            raise FileNotFoundError(f"Missing captcha_predictions.csv in {run_dir}")
+
+        val_data = np.load(val_path)
+        v_logits = val_data["logits"].astype(np.float64)
+        v_targets = val_data["targets"]
+        v_classes = [str(c) for c in val_data["class_names"]]
+
+        if ref_classes is None:
+            ref_classes = v_classes
+            ref_targets = v_targets
+        else:
+            if v_classes != ref_classes:
+                raise ValueError(f"Class name mismatch in {run_dir}: {v_classes} vs {ref_classes}")
+            if not np.array_equal(v_targets, ref_targets):
+                raise ValueError(f"Validation target mismatch in {run_dir}")
+
+        df = pd.read_csv(csv_path)
+        if "ImageName" not in df.columns:
+            raise ValueError(f"Missing ImageName column in {csv_path}")
+        missing_cols = [c for c in ref_classes if c not in df.columns]
+        if missing_cols:
+            raise ValueError(f"Missing class columns in {csv_path}: {missing_cols}")
+
+        files = df["ImageName"].astype(str).tolist()
+        t_logits = df[ref_classes].to_numpy(dtype=np.float64)
+
+        if ref_files is None:
+            ref_files = files
+        elif files != ref_files:
+            # Align by ImageName if ordering differs
+            df_aligned = df.set_index("ImageName").loc[ref_files]
+            t_logits = df_aligned[ref_classes].to_numpy(dtype=np.float64)
+
+        temp = 1.0
+        if args.ensemble_temp_scale:
+            temp = fit_temperature(v_logits, v_targets)
+            v_logits = v_logits / temp
+            t_logits = t_logits / temp
+
+        v_preds = np.argmax(v_logits, axis=1)
+        v_acc = float(np.mean(v_preds == v_targets))
+        v_f1 = float(f1_score(v_targets, v_preds, average="macro", zero_division=0))
+
+        per_run_stats.append({
+            "run_dir": run_dir,
+            "val_acc": v_acc,
+            "val_macro_f1": v_f1,
+            "temperature": temp,
+        })
+        print(f"  [{run_dir}] val_acc={v_acc:.4f} | val_macro_f1={v_f1:.4f} | temp={temp:.3f}")
+
+        val_logits_list.append(v_logits)
+        test_logits_list.append(t_logits)
+
+    if args.ensemble_weights is not None:
+        if len(args.ensemble_weights) != len(args.ensemble_dirs):
+            raise ValueError("--ensemble-weights must match length of --ensemble-dirs")
+        weights = np.asarray(args.ensemble_weights, dtype=np.float64)
+    elif args.ensemble_mode == "val_f1":
+        weights = np.asarray([s["val_macro_f1"] for s in per_run_stats], dtype=np.float64)
+    elif args.ensemble_mode == "val_acc":
+        weights = np.asarray([s["val_acc"] for s in per_run_stats], dtype=np.float64)
+    else:
+        weights = np.ones(len(args.ensemble_dirs), dtype=np.float64)
+
+    weights = np.clip(weights, 0.0, None)
+    if weights.sum() <= 0:
+        weights = np.ones(len(args.ensemble_dirs), dtype=np.float64)
+    weights = weights / weights.sum()
+
+    print("=> Ensemble weights:", {d: round(float(w), 4) for d, w in zip(args.ensemble_dirs, weights)})
+
+    blended_val = sum(w * vl for w, vl in zip(weights, val_logits_list))
+    blended_test = sum(w * tl for w, tl in zip(weights, test_logits_list))
+
+    val_logits_out = os.path.join(output_dir, "val_logits.npz")
+    np.savez(
+        val_logits_out,
+        logits=blended_val.astype(np.float32),
+        targets=np.asarray(ref_targets),
+        class_names=np.asarray(ref_classes),
+    )
+
+    val_preds = np.argmax(blended_val, axis=1)
+    ens_acc = float(np.mean(val_preds == ref_targets))
+    ens_f1 = float(f1_score(ref_targets, val_preds, average="macro", zero_division=0))
+    print(f"\nEnsemble ValAcc={ens_acc:.4f} | Ensemble ValMacroF1={ens_f1:.4f}")
+    print(classification_report(
+        ref_targets, val_preds, labels=list(range(len(ref_classes))), target_names=ref_classes, zero_division=0
+    ))
+
+    if args.tune_other_bias:
+        bias_json_out = os.path.join(output_dir, "logit_bias_other.json")
+        tune_other_bias(val_logits_out, ref_classes, bias_json_out)
+
+    if args.logit_bias_json is not None:
+        print(f"=> Applying logit bias from {args.logit_bias_json}")
+        blended_test = apply_logit_bias(blended_test, args.logit_bias_json, ref_classes)
+
+    save_predictions_csv(ref_files, blended_test, ref_classes, output_dir)
+
+    summary = {
+        "mode": args.ensemble_mode,
+        "temp_scaling": args.ensemble_temp_scale,
+        "weights": {d: float(w) for d, w in zip(args.ensemble_dirs, weights)},
+        "ensemble_val_acc": ens_acc,
+        "ensemble_val_macro_f1": ens_f1,
+        "runs": per_run_stats,
+    }
+    summary_path = os.path.join(output_dir, "ensemble_summary.json")
+    with open(summary_path, "w") as f:
+        json.dump(summary, f, indent=2)
+    print(f"=> Saved ensemble summary to {summary_path}")
+
+
 @torch.no_grad()
 def predict_test(model, test_loader, device, tta_hflip: bool, bias_json: str | None, class_names: list[str]):
     model.eval()
@@ -553,14 +725,20 @@ def save_run_config(args, device: torch.device, output_dir: str):
 
 def main():
     args = parse_args()
+    output_dir = args.output_dir
+    os.makedirs(output_dir, exist_ok=True)
+
+    if args.ensemble_only:
+        save_run_config(args, torch.device("cpu"), output_dir)
+        run_ensemble(args, output_dir)
+        return
+
     device = resolve_device(args.device)
     if device.type == "cuda":
         print(f"Using device: cuda ({torch.cuda.get_device_name(0)})")
     else:
         print("Using device: cpu")
 
-    output_dir = args.output_dir
-    os.makedirs(output_dir, exist_ok=True)
     save_run_config(args, device, output_dir)
 
     best_checkpoint = args.checkpoint or os.path.join(output_dir, "best_model.pth")
@@ -626,7 +804,7 @@ def main():
             model, train_loader, optimizer, criterion, device, scaler, mixup_alpha=mixup_alpha
         )
         valid_loss, valid_acc, valid_f1, _, _ = validate(
-            model, valid_loader, criterion, device, class_names, tta_hflip=args.val_tta_hflip
+            model, valid_loader, criterion, device, class_names, tta_hflip=args.tta_hflip
         )
         if isinstance(scheduler, optim.lr_scheduler.ReduceLROnPlateau):
             scheduler.step(valid_acc)
