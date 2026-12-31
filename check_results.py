@@ -1,20 +1,48 @@
-import pandas as pd
-import numpy as np
 import os
+import json
+import numpy as np
+import pandas as pd
 
-# Check if any prediction files exist from previous runs
-pred_dirs = ['prediction', 'runs/resnet50_288']
-for d in pred_dirs:
-    if os.path.exists(d):
-        csv_path = os.path.join(d, 'captcha_predictions.csv')
-        if os.path.exists(csv_path):
-            df = pd.read_csv(csv_path)
-            inf_count = (df.iloc[:,1:]!=df.iloc[:,1:]).sum().sum()
-            print(f'{csv_path}: shape={df.shape}, NaN={int(df.isna().sum().sum())}, Inf={int(inf_count)}')
+runs = [
+    'base',
+    'erasing', 
+    'geom_blur',
+    'no_hflip_erasing'
+]
 
-# Check val_logits
-for d in pred_dirs:
-    npz_path = os.path.join(d, 'val_logits.npz')
-    if os.path.exists(npz_path):
-        data = np.load(npz_path, allow_pickle=True)
-        print(f'{npz_path}: logits shape={data["logits"].shape}, range [{float(data["logits"].min()):.4f}, {float(data["logits"].max()):.4f}]')
+for run in runs:
+    path = f'runs/aug_ablation_r50/{run}'
+    print(f"\n=== {run} ===")
+    
+    # Check val_logits.npz
+    try:
+        data = np.load(f'{path}/val_logits.npz')
+        logits = data['logits']
+        targets = data['targets']
+        class_names = [str(c) for c in data['class_names']]
+        print(f"  Logits shape: {logits.shape}")
+        print(f"  NaN count: {np.isnan(logits).sum()}")
+        print(f"  Inf count: {np.isinf(logits).sum()}")
+        print(f"  Logits range: {logits.min():.4f} - {logits.max():.4f}")
+    except Exception as e:
+        print(f"  Error loading val_logits: {e}")
+    
+    # Check predictions CSV
+    try:
+        df = pd.read_csv(f'{path}/captcha_predictions.csv')
+        print(f"  CSV shape: {df.shape}")
+        print(f"  NaN count: {df.isna().sum().sum()}")
+        print(f"  Inf count: {(df.iloc[:,1:]!=df.iloc[:,1:]).sum().sum()}")
+    except Exception as e:
+        print(f"  Error loading CSV: {e}")
+    
+    # Read run_config.json
+    try:
+        with open(f'{path}/run_config.json') as f:
+            config = json.load(f)
+        print(f"  Epochs: {config.get('epochs')}")
+        print(f"  LR: {config.get('lr')}")
+        print(f"  Random erasing: {config.get('random_erasing')}")
+        print(f"  TTA hflip: {config.get('tta_hflip')}")
+    except Exception as e:
+        print(f"  Error reading config: {e}")

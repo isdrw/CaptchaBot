@@ -1,0 +1,122 @@
+def build_model(args, num_classes: int) -> nn.Module:
+    arch = args.model
+    if arch == "scratch":
+        print("=> Building scratch CNN...")
+        return _scratch_cnn(num_classes)
+
+    if _is_clip_arch(arch):
+        parts = arch.split(":", 2)
+        if len(parts) != 3:
+            raise ValueError(
+                "Use format clip:<arch>:<pretrained>, e.g. clip:ViT-L-14-336:openai"
+            )
+        _, clip_arch, pretrained = parts
+        print(f"=> Building OpenCLIP {clip_arch} ({pretrained})...")
+        model = ClipClassifier(clip_arch, pretrained, num_classes)
+        for name, param in model.named_parameters():
+            param.requires_grad = _is_head_param(name)
+        return model
+
+    print(f"=> Building {arch} with pretrained weights...")
+    if arch == "resnet18":
+        model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    elif arch == "resnet34":
+        model = models.resnet34(weights=models.ResNet34_Weights.DEFAULT)
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    elif arch == "resnet50":
+        model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    elif arch == "convnext_tiny":
+        model = models.convnext_tiny(weights=models.ConvNeXt_Tiny_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    elif arch == "convnext_base":
+        model = models.convnext_base(weights=models.ConvNeXt_Base_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    elif arch == "convnext_large":
+        model = models.convnext_large(weights=models.ConvNeXt_Large_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    elif arch == "densenet201":
+        model = models.densenet201(weights=models.DenseNet201_Weights.DEFAULT)
+        model.classifier = nn.Linear(model.classifier.in_features, num_classes)
+    elif arch == "swin_b":
+        model = models.swin_b(weights=models.Swin_B_Weights.DEFAULT)
+        model.head = nn.Linear(model.head.in_features, num_classes)
+    elif arch == "vit_b_16":
+        model = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_SWAG_E2E_V1)
+        model.heads.head = nn.Linear(model.heads.head.in_features, num_classes)
+    elif arch == "efficientnet_b2":
+        model = models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    else:
+        raise ValueError(f"Unsupported model architecture: {arch}")
+
+    for name, param in model.named_parameters():
+        param.requires_grad = _is_head_param(name)
+    return model
+
+
+def set_backbone_trainable(
+    model: nn.Module,
+    freeze_backbone: bool,
+    unfreeze_earlier: bool,
+    unfreeze_all: bool = False,
+):
+    for name, param in model.named_parameters():
+        if _is_head_param(name):
+            param.requires_grad = True
+        elif freeze_backbone:
+            param.requires_grad = False
+        elif unfreeze_all:
+            param.requires_grad = True
+        elif (
+            "layer4" in name
+            or "features.7" in name
+            or "features.8" in name
+            or (
+                unfreeze_earlier
+                and (
+                    "layer3" in name
+                    or "layer2" in name
+                    or "features.6" in name
+                    or "features.5" in name
+                    or "features.4" in name
+                )
+            )
+        ):
+            param.requires_grad = True
+
+
+def build_optimizer(model: nn.Module, args, phase2: bool):
+    if not phase2:
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        return optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+
+    head_params, decay_params, no_decay_params = [], [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if _is_head_param(name):
+            head_params.append(param)
+        elif "bn" in name or "norm" in name or "bias" in name:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    return optim.AdamW([
+        {"params": head_params, "lr": args.lr, "weight_decay": args.weight_decay},
+        {"params": decay_params, "lr": args.backbone_lr, "weight_decay": args.weight_decay},
+        {"params": no_decay_params, "lr": args.backbone_lr, "weight_decay": 0.0},
+    ])
+
+
+def make_scheduler(optimizer, args, remaining_epochs: int):
+    if args.scheduler == "cosine":
+        return optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, remaining_epochs), eta_min=args.backbone_lr * 0.05
+        )
+    return optim.lr_schedul

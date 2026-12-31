@@ -1,0 +1,45 @@
+{
+  "mode": "val_acc",
+  "temp_scaling": true,
+  "weights": {
+    "runs/swin_b_224_bf16": 0.20047355958958168,
+    "runs/vit_b16_384": 0.20086819258089977,
+    "runs/convnext_base_384": 0.20086819258089977,
+    "runs/densenet201_384": 0.19218626677190212,
+    "runs/clip_vit_l14_336_bf16_run10": 0.20560378847671662
+  },
+  "ensemble_val_acc": 0.865,
+  "ensemble_val_macro_f1": 0.8508262154607668,
+  "runs": [
+    {
+      "run_dir": "runs/swin_b_224_bf16",
+      "val_acc": 0.8466666666666667,
+      "val_macro_f1": 0.8311751054327644,
+      "temperature": 1.0170118500445058
+    },
+    {
+      "run_dir": "runs/vit_b16_384",
+      "val_acc": 0.8483333333333334,
+      "val_macro_f1": 0.8296944775311434,
+      "temperature": 0.9994392947488846
+    },
+    {
+      "run_dir": "runs/convnext_base_384",
+      "val_acc": 0.8483333333333334,
+      "val_macro_f1": 0.8296944775311434,
+      "temperature": 0.9994392947488846
+    },
+    {
+      "run_dir": "runs/densenet201_384",
+      "val_acc": 0.8116666666666666,
+      "val_macro_f1": 0.7826482324771228,
+      "temperature": 0.8384629150312557
+    },
+    {
+      "run_dir": "runs/clip_vit_l14_336_bf16_run10",
+      "val_acc": 0.8683333333333333,
+      "val_macro_f1": 0.8715147154930575,
+      "temperature": 1.097736111951165
+    }
+  ]
+}
