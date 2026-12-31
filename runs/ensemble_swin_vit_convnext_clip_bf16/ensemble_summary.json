@@ -1,0 +1,31 @@
+{
+  "mode": "val_acc",
+  "temp_scaling": true,
+  "weights": {
+    "runs/swin_b_224_bf16": 0.3294422827496758,
+    "runs/ensemble_vit_convnext_densenet_clip_bf16": 0.3326848249027238,
+    "runs/clip_vit_l14_336_bf16_run10": 0.33787289234760054
+  },
+  "ensemble_val_acc": 0.8633333333333333,
+  "ensemble_val_macro_f1": 0.8522900091330224,
+  "runs": [
+    {
+      "run_dir": "runs/swin_b_224_bf16",
+      "val_acc": 0.8466666666666667,
+      "val_macro_f1": 0.8311751054327644,
+      "temperature": 1.0170118500445058
+    },
+    {
+      "run_dir": "runs/ensemble_vit_convnext_densenet_clip_bf16",
+      "val_acc": 0.855,
+      "val_macro_f1": 0.8473758026689131,
+      "temperature": 0.9406739883547867
+    },
+    {
+      "run_dir": "runs/clip_vit_l14_336_bf16_run10",
+      "val_acc": 0.8683333333333333,
+      "val_macro_f1": 0.8715147154930575,
+      "temperature": 1.097736111951165
+    }
+  ]
+}
