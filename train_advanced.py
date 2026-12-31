@@ -2,9 +2,10 @@
 """
 Advanced CAPTCHA Image Classification Training & Ensembling Script.
 Includes: stratified split, aspect-preserving resize / native-res option,
-multi-backbone support, two-stage fine-tuning, differential LR, AMP,
-Mixup, label smoothing, class weighting, val logits saving, TTA hflip,
-bias tuning, run metadata logging, --eval-only, and --ensemble-only mode.
+multi-backbone support (torchvision + OpenCLIP / SigLIP), two-stage fine-tuning,
+differential LR, AMP (bf16/fp16/fp32), gradient clipping, Mixup, label smoothing,
+class weighting, val logits saving, TTA hflip, bias tuning, run metadata logging,
+--eval-only, and --ensemble-only mode.
 """
 
 import argparse
@@ -23,6 +24,42 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, models, transforms
+
+try:
+    import open_clip
+except ImportError:
+    open_clip = None
+
+
+def _is_clip_arch(arch: str) -> bool:
+    return arch.startswith("clip:")
+
+
+def _is_head_param(name: str) -> bool:
+    return name.startswith(("fc.", "classifier.", "head.", "heads.", "clip_head."))
+
+
+class ClipClassifier(nn.Module):
+    def __init__(self, model_name: str, pretrained: str, num_classes: int):
+        super().__init__()
+        if open_clip is None:
+            raise RuntimeError(
+                "CLIP/SigLIP support requires open-clip-torch (`pip install open-clip-torch`)."
+            )
+        clip_model, _, _ = open_clip.create_model_and_transforms(
+            model_name, pretrained=pretrained
+        )
+        self.visual = clip_model.visual
+        embed_dim = getattr(clip_model, "embed_dim", None)
+        if embed_dim is None:
+            embed_dim = clip_model.visual.output_dim
+        self.clip_head = nn.Linear(embed_dim, num_classes)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feats = self.visual(x)
+        if isinstance(feats, tuple):
+            feats = feats[0]
+        return self.clip_head(feats.float())
 
 
 def set_seed(seed: int = 42):
@@ -45,75 +82,196 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
+def _resolve_amp(device: torch.device, amp_dtype: str):
+    if device.type != "cuda" or amp_dtype == "fp32":
+        return False, torch.float32, False
+    if amp_dtype == "bf16" and torch.cuda.is_bf16_supported():
+        return True, torch.bfloat16, False  # No GradScaler needed for bf16
+    return True, torch.float16, True
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="CAPTCHA Trainer & Ensembler")
     parser.add_argument("--data-dir", type=str, default="data/train_val/train_val_data")
     parser.add_argument("--test-dir", type=str, default="data/test/test_data/test")
     parser.add_argument("--output-dir", type=str, default="prediction")
-    parser.add_argument("--checkpoint", type=str, default=None,
-                        help="Path to model checkpoint (default: <output-dir>/best_model.pth)")
-    parser.add_argument("--save-checkpoint", action="store_true", default=False,
-                        help="Write best_model.pth to disk (disabled by default to avoid large repo files)")
-    parser.add_argument("--eval-only", action="store_true",
-                        help="Run evaluation only without training")
-    parser.add_argument("--ensemble-only", action="store_true", default=False,
-                        help="Blend saved val_logits.npz and captcha_predictions.csv from --ensemble-dirs")
-    parser.add_argument("--ensemble-dirs", nargs="+", default=None,
-                        help="List of run directories containing val_logits.npz and captcha_predictions.csv")
-    parser.add_argument("--ensemble-weights", type=float, nargs="+", default=None,
-                        help="Optional explicit weights matching --ensemble-dirs")
-    parser.add_argument("--ensemble-mode", type=str, choices=["uniform", "val_acc", "val_f1"], default="val_acc",
-                        help="Automatic weighting scheme when --ensemble-weights is not provided")
-    parser.add_argument("--ensemble-temp-scale", action="store_true", default=False,
-                        help="Fit per-model temperature scaling on val_logits.npz before blending")
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Path to model checkpoint (default: <output-dir>/best_model.pth)",
+    )
+    parser.add_argument(
+        "--save-checkpoint",
+        action="store_true",
+        default=False,
+        help="Write best_model.pth to disk (disabled by default to avoid large repo files)",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Run evaluation only without training",
+    )
+    parser.add_argument(
+        "--ensemble-only",
+        action="store_true",
+        default=False,
+        help="Blend saved val_logits.npz and captcha_predictions.csv from --ensemble-dirs",
+    )
+    parser.add_argument(
+        "--ensemble-dirs",
+        nargs="+",
+        default=None,
+        help="List of run directories containing val_logits.npz and captcha_predictions.csv",
+    )
+    parser.add_argument(
+        "--ensemble-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Optional explicit weights matching --ensemble-dirs",
+    )
+    parser.add_argument(
+        "--ensemble-mode",
+        type=str,
+        choices=["uniform", "val_acc", "val_f1"],
+        default="val_acc",
+        help="Automatic weighting scheme when --ensemble-weights is not provided",
+    )
+    parser.add_argument(
+        "--ensemble-temp-scale",
+        action="store_true",
+        default=False,
+        help="Fit per-model temperature scaling on val_logits.npz before blending",
+    )
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument(
         "--model",
         type=str,
-        choices=[
-            "scratch", "resnet18", "resnet34", "resnet50",
-            "convnext_tiny", "convnext_base", "convnext_large", "efficientnet_b2",
-            "vit_b_16",
-        ],
         default="resnet18",
+        help=(
+            "Model arch: scratch, resnet18, resnet34, resnet50, convnext_tiny, "
+            "convnext_base, convnext_large, densenet201, swin_b, efficientnet_b2, "
+            "vit_b_16, or clip:<arch>:<pretrained> (e.g. clip:ViT-L-14-336:openai)"
+        ),
     )
-    parser.add_argument("--img-size", type=int, default=224,
-                        help="Target size when not using --native-res (e.g. 224, 288, 384)")
-    parser.add_argument("--native-res", action="store_true", default=False,
-                        help="Keep original image dimensions without resizing (use --batch-size 1 if sizes vary)")
-    parser.add_argument("--resize-mode", type=str, choices=["pad", "stretch", "shortest"], default="pad",
-                        help="How to resize to --img-size: pad (letterbox), stretch, or shortest-edge")
+    parser.add_argument(
+        "--img-size",
+        type=int,
+        default=224,
+        help="Target size when not using --native-res (e.g. 224, 288, 336, 384)",
+    )
+    parser.add_argument(
+        "--native-res",
+        action="store_true",
+        default=False,
+        help="Keep original image dimensions without resizing (use --batch-size 1 if sizes vary)",
+    )
+    parser.add_argument(
+        "--resize-mode",
+        type=str,
+        choices=["pad", "stretch", "shortest"],
+        default="pad",
+        help="How to resize to --img-size: pad (letterbox), stretch, or shortest-edge",
+    )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--lr", type=float, default=1e-3, help="Classifier LR")
-    parser.add_argument("--backbone-lr", type=float, default=1e-4, help="Backbone LR after unfreeze")
+    parser.add_argument(
+        "--backbone-lr", type=float, default=1e-4, help="Backbone LR after unfreeze"
+    )
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        help="Max gradient norm for clipping (0.0=disabled)",
+    )
     parser.add_argument("--patience", type=int, default=7)
-    parser.add_argument("--scheduler", type=str, choices=["plateau", "cosine"], default="plateau",
-                        help="LR schedule for Phase 2 (plateau or cosine)")
-    parser.add_argument("--freeze-epochs", type=int, default=2, help="Epochs to train only head")
-    parser.add_argument("--unfreeze-layer3", action="store_true", help="Also unfreeze earlier backbone stage")
-    parser.add_argument("--unfreeze-all", action="store_true", help="Unfreeze the entire backbone in Phase 2")
+    parser.add_argument(
+        "--scheduler",
+        type=str,
+        choices=["plateau", "cosine"],
+        default="plateau",
+        help="LR schedule for Phase 2 (plateau or cosine)",
+    )
+    parser.add_argument(
+        "--freeze-epochs", type=int, default=2, help="Epochs to train only head"
+    )
+    parser.add_argument(
+        "--unfreeze-layer3",
+        action="store_true",
+        help="Also unfreeze earlier backbone stage",
+    )
+    parser.add_argument(
+        "--unfreeze-all",
+        action="store_true",
+        help="Unfreeze the entire backbone in Phase 2",
+    )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", type=str, choices=["auto", "cuda", "cpu"], default="auto")
-    parser.add_argument("--tta-hflip", action="store_true", default=False,
-                        help="Test-time augmentation with horizontal flip averaging on test set")
-    parser.add_argument("--val-tta-hflip", action="store_true", default=False,
-                        help="Also use horizontal-flip TTA during validation")
-    parser.add_argument("--weight-power", type=float, default=0.5,
-                        help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse")
-    parser.add_argument("--label-smoothing", type=float, default=0.0,
-                        help="Label smoothing epsilon for CrossEntropyLoss (0.0=none)")
-    parser.add_argument("--mixup-alpha", type=float, default=0.0,
-                        help="Mixup Beta alpha (>0 enables Mixup during training)")
-    parser.add_argument("--mixup-stop-frac", type=float, default=0.85,
-                        help="Stop Mixup after this fraction of total epochs")
-    parser.add_argument("--random-erasing", type=float, default=0.0,
-                        help="Probability of RandomErasing on training tensors (0.0=off)")
-    parser.add_argument("--logit-bias-json", type=str, default=None,
-                        help="Path to JSON with per-class logit bias adjustments (applied to test preds)")
-    parser.add_argument("--tune-other-bias", action="store_true",
-                        help="Grid-search Other-class bias offset and write logit-bias JSON")
+    parser.add_argument(
+        "--device", type=str, choices=["auto", "cuda", "cpu"], default="auto"
+    )
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        choices=["fp16", "bf16", "fp32"],
+        default="bf16",
+        help="CUDA autocast precision (bf16 recommended for CLIP/ViT to avoid FP16 collapse)",
+    )
+    parser.add_argument(
+        "--tta-hflip",
+        action="store_true",
+        default=False,
+        help="Test-time augmentation with horizontal flip averaging on test set",
+    )
+    parser.add_argument(
+        "--val-tta-hflip",
+        action="store_true",
+        default=False,
+        help="Also use horizontal-flip TTA during validation",
+    )
+    parser.add_argument(
+        "--weight-power",
+        type=float,
+        default=0.5,
+        help="Class weight power: 0.0=none, 0.5=sqrt(inv), 1.0=inverse",
+    )
+    parser.add_argument(
+        "--label-smoothing",
+        type=float,
+        default=0.0,
+        help="Label smoothing epsilon for CrossEntropyLoss (0.0=none)",
+    )
+    parser.add_argument(
+        "--mixup-alpha",
+        type=float,
+        default=0.0,
+        help="Mixup Beta alpha (>0 enables Mixup during training)",
+    )
+    parser.add_argument(
+        "--mixup-stop-frac",
+        type=float,
+        default=0.85,
+        help="Stop Mixup after this fraction of total epochs",
+    )
+    parser.add_argument(
+        "--random-erasing",
+        type=float,
+        default=0.0,
+        help="Probability of RandomErasing on training tensors (0.0=off)",
+    )
+    parser.add_argument(
+        "--logit-bias-json",
+        type=str,
+        default=None,
+        help="Path to JSON with per-class logit bias adjustments (applied to test preds)",
+    )
+    parser.add_argument(
+        "--tune-other-bias",
+        action="store_true",
+        help="Grid-search Other-class bias offset and write logit-bias JSON",
+    )
     return parser.parse_args()
 
 
@@ -136,7 +294,9 @@ class LetterboxPad:
         pad_top = (self.size - new_h) // 2
         pad_right = self.size - new_w - pad_left
         pad_bottom = self.size - new_h - pad_top
-        return ImageOps.expand(resized, border=(pad_left, pad_top, pad_right, pad_bottom), fill=self.fill)
+        return ImageOps.expand(
+            resized, border=(pad_left, pad_top, pad_right, pad_bottom), fill=self.fill
+        )
 
 
 class TestImageDataset(Dataset):
@@ -161,6 +321,16 @@ def build_transforms(args):
     train_ops = []
     val_ops = []
 
+    if "siglip" in args.model.lower():
+        norm_mean = [0.5, 0.5, 0.5]
+        norm_std = [0.5, 0.5, 0.5]
+    elif _is_clip_arch(args.model):
+        norm_mean = [0.48145466, 0.4578275, 0.40821073]
+        norm_std = [0.26862954, 0.26130258, 0.27577711]
+    else:
+        norm_mean = [0.485, 0.456, 0.406]
+        norm_std = [0.229, 0.224, 0.225]
+
     if not args.native_res:
         if args.resize_mode == "pad":
             train_ops.append(LetterboxPad(args.img_size))
@@ -177,14 +347,14 @@ def build_transforms(args):
         transforms.RandomRotation(degrees=10),
         transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.03),
         transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        transforms.Normalize(norm_mean, norm_std),
     ])
     if args.random_erasing > 0.0:
         train_ops.append(transforms.RandomErasing(p=args.random_erasing, scale=(0.02, 0.15)))
 
     val_ops.extend([
         transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        transforms.Normalize(norm_mean, norm_std),
     ])
 
     return transforms.Compose(train_ops), transforms.Compose(val_ops)
@@ -231,18 +401,27 @@ def load_data(args, device: torch.device):
     pin_mem = device.type == "cuda"
 
     train_loader = DataLoader(
-        train_dataset, batch_size=args.batch_size, shuffle=True,
-        num_workers=args.num_workers, pin_memory=pin_mem
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
     )
     valid_loader = DataLoader(
-        valid_dataset, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, pin_memory=pin_mem
+        valid_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
     )
 
     test_dataset = TestImageDataset(args.test_dir, transform=val_transform)
     test_loader = DataLoader(
-        test_dataset, batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, pin_memory=pin_mem
+        test_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
     )
 
     return {
@@ -272,55 +451,66 @@ def _scratch_cnn(num_classes: int) -> nn.Module:
     return model
 
 
-def _is_head_param(name: str) -> bool:
-    return name.startswith(("fc.", "classifier.", "heads."))
-
-
 def build_model(args, num_classes: int) -> nn.Module:
     arch = args.model
     if arch == "scratch":
         print("=> Building scratch CNN...")
         return _scratch_cnn(num_classes)
 
-    print(f"=> Building {arch} with pretrained weights...")
-    try:
-        if arch == "resnet18":
-            model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-            model.fc = nn.Linear(model.fc.in_features, num_classes)
-        elif arch == "resnet34":
-            model = models.resnet34(weights=models.ResNet34_Weights.DEFAULT)
-            model.fc = nn.Linear(model.fc.in_features, num_classes)
-        elif arch == "resnet50":
-            model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
-            model.fc = nn.Linear(model.fc.in_features, num_classes)
-        elif arch == "convnext_tiny":
-            model = models.convnext_tiny(weights=models.ConvNeXt_Tiny_Weights.DEFAULT)
-            in_f = model.classifier[-1].in_features
-            model.classifier[-1] = nn.Linear(in_f, num_classes)
-        elif arch == "convnext_base":
-            model = models.convnext_base(weights=models.ConvNeXt_Base_Weights.DEFAULT)
-            in_f = model.classifier[-1].in_features
-            model.classifier[-1] = nn.Linear(in_f, num_classes)
-        elif arch == "convnext_large":
-            model = models.convnext_large(weights=models.ConvNeXt_Large_Weights.DEFAULT)
-            in_f = model.classifier[-1].in_features
-        elif arch == "vit_b_16":
-            model = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_SWAG_E2E_V1)
-            # Replace the head for 12 classes
-            model.heads.head = nn.Linear(model.heads.head.in_features, num_classes)
-        elif arch == "efficientnet_b2":
-            model = models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.DEFAULT)
-            in_f = model.classifier[-1].in_features
-            model.classifier[-1] = nn.Linear(in_f, num_classes)
-        else:
-            return _scratch_cnn(num_classes)
-
+    if _is_clip_arch(arch):
+        parts = arch.split(":", 2)
+        if len(parts) != 3:
+            raise ValueError(
+                "Use format clip:<arch>:<pretrained>, e.g. clip:ViT-L-14-336:openai"
+            )
+        _, clip_arch, pretrained = parts
+        print(f"=> Building OpenCLIP {clip_arch} ({pretrained})...")
+        model = ClipClassifier(clip_arch, pretrained, num_classes)
         for name, param in model.named_parameters():
             param.requires_grad = _is_head_param(name)
         return model
-    except Exception as exc:
-        print(f"Failed pretrained weights for {arch}: {exc}, falling back to scratch CNN")
-        return _scratch_cnn(num_classes)
+
+    print(f"=> Building {arch} with pretrained weights...")
+    if arch == "resnet18":
+        model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    elif arch == "resnet34":
+        model = models.resnet34(weights=models.ResNet34_Weights.DEFAULT)
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    elif arch == "resnet50":
+        model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+        model.fc = nn.Linear(model.fc.in_features, num_classes)
+    elif arch == "convnext_tiny":
+        model = models.convnext_tiny(weights=models.ConvNeXt_Tiny_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    elif arch == "convnext_base":
+        model = models.convnext_base(weights=models.ConvNeXt_Base_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    elif arch == "convnext_large":
+        model = models.convnext_large(weights=models.ConvNeXt_Large_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    elif arch == "densenet201":
+        model = models.densenet201(weights=models.DenseNet201_Weights.DEFAULT)
+        model.classifier = nn.Linear(model.classifier.in_features, num_classes)
+    elif arch == "swin_b":
+        model = models.swin_b(weights=models.Swin_B_Weights.DEFAULT)
+        model.head = nn.Linear(model.head.in_features, num_classes)
+    elif arch == "vit_b_16":
+        model = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_SWAG_E2E_V1)
+        model.heads.head = nn.Linear(model.heads.head.in_features, num_classes)
+    elif arch == "efficientnet_b2":
+        model = models.efficientnet_b2(weights=models.EfficientNet_B2_Weights.DEFAULT)
+        in_f = model.classifier[-1].in_features
+        model.classifier[-1] = nn.Linear(in_f, num_classes)
+    else:
+        raise ValueError(f"Unsupported model architecture: {arch}")
+
+    for name, param in model.named_parameters():
+        param.requires_grad = _is_head_param(name)
+    return model
 
 
 def set_backbone_trainable(
@@ -401,13 +591,23 @@ class AverageMeter:
         self.avg = self.sum / self.count
 
 
-def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_alpha: float = 0.0):
+def train_one_epoch(
+    model,
+    loader,
+    optimizer,
+    criterion,
+    device,
+    scaler,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    mixup_alpha: float = 0.0,
+    grad_clip: float = 1.0,
+):
     model.train()
     losses = AverageMeter()
     correct = 0
     total = 0
-    use_amp = device.type == "cuda"
-    non_blocking = use_amp
+    non_blocking = device.type == "cuda"
 
     for inputs, labels in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
@@ -423,7 +623,7 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_a
         else:
             mixed_inputs = inputs
 
-        with torch.amp.autocast(device.type, enabled=use_amp):
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=amp_enabled):
             outputs = model(mixed_inputs)
             if use_mixup:
                 loss = lam * criterion(outputs, labels_a) + (1.0 - lam) * criterion(outputs, labels_b)
@@ -432,10 +632,15 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_a
 
         if scaler is not None and scaler.is_enabled():
             scaler.scale(loss).backward()
+            if grad_clip > 0.0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             scaler.step(optimizer)
             scaler.update()
         else:
             loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
 
         losses.update(loss.item(), inputs.size(0))
@@ -447,19 +652,28 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, mixup_a
 
 
 @torch.no_grad()
-def validate(model, loader, criterion, device, class_names, save_path=None, tta_hflip: bool = False):
+def validate(
+    model,
+    loader,
+    criterion,
+    device,
+    class_names,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    save_path=None,
+    tta_hflip: bool = False,
+):
     model.eval()
     losses = AverageMeter()
     correct = 0
     total = 0
     all_preds, all_targets, all_logits = [], [], []
-    use_amp = device.type == "cuda"
-    non_blocking = use_amp
+    non_blocking = device.type == "cuda"
 
     for inputs, labels in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
-        with torch.amp.autocast(device.type, enabled=use_amp):
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=amp_enabled):
             outputs = model(inputs)
             loss = criterion(outputs, labels)
             if tta_hflip:
@@ -471,21 +685,29 @@ def validate(model, loader, criterion, device, class_names, save_path=None, tta_
         correct += predicted.eq(labels).sum().item()
         all_preds.extend(predicted.cpu().numpy())
         all_targets.extend(labels.cpu().numpy())
-        all_logits.extend(outputs.cpu().numpy())
+        all_logits.extend(outputs.float().cpu().numpy())
 
     avg_loss = losses.avg
     avg_acc = correct / total
     target_labels = list(range(len(class_names)))
-    avg_f1 = f1_score(all_targets, all_preds, average="macro", zero_division=0) if len(set(all_targets)) > 1 else 0.0
+    avg_f1 = (
+        f1_score(all_targets, all_preds, average="macro", zero_division=0)
+        if len(set(all_targets)) > 1
+        else 0.0
+    )
     report = classification_report(
         all_targets, all_preds, labels=target_labels, target_names=class_names, zero_division=0
     )
-    cm = confusion_matrix(all_targets, all_preds, labels=target_labels) if all_targets else np.array([[0]])
+    cm = (
+        confusion_matrix(all_targets, all_preds, labels=target_labels)
+        if all_targets
+        else np.array([[0]])
+    )
 
     if save_path is not None:
         np.savez(
             save_path,
-            logits=np.asarray(all_logits),
+            logits=np.asarray(all_logits, dtype=np.float32),
             targets=np.asarray(all_targets),
             class_names=np.asarray(class_names),
         )
@@ -495,6 +717,9 @@ def validate(model, loader, criterion, device, class_names, save_path=None, tta_
 
 
 def apply_logit_bias(logits: np.ndarray, bias_json: str, class_names: list[str]) -> np.ndarray:
+    if not bias_json or bias_json == "null":
+        # No logit bias adjustment requested
+        return logits
     with open(bias_json, "r") as f:
         bias_dict = json.load(f)
     bias_array = np.array([float(bias_dict.get(cls, 0.0)) for cls in class_names], dtype=np.float64)
@@ -594,7 +819,6 @@ def run_ensemble(args, output_dir: str):
         if ref_files is None:
             ref_files = files
         elif files != ref_files:
-            # Align by ImageName if ordering differs
             df_aligned = df.set_index("ImageName").loc[ref_files]
             t_logits = df_aligned[ref_classes].to_numpy(dtype=np.float64)
 
@@ -652,9 +876,15 @@ def run_ensemble(args, output_dir: str):
     ens_acc = float(np.mean(val_preds == ref_targets))
     ens_f1 = float(f1_score(ref_targets, val_preds, average="macro", zero_division=0))
     print(f"\nEnsemble ValAcc={ens_acc:.4f} | Ensemble ValMacroF1={ens_f1:.4f}")
-    print(classification_report(
-        ref_targets, val_preds, labels=list(range(len(ref_classes))), target_names=ref_classes, zero_division=0
-    ))
+    print(
+        classification_report(
+            ref_targets,
+            val_preds,
+            labels=list(range(len(ref_classes))),
+            target_names=ref_classes,
+            zero_division=0,
+        )
+    )
 
     if args.tune_other_bias:
         bias_json_out = os.path.join(output_dir, "logit_bias_other.json")
@@ -681,19 +911,27 @@ def run_ensemble(args, output_dir: str):
 
 
 @torch.no_grad()
-def predict_test(model, test_loader, device, tta_hflip: bool, bias_json: str | None, class_names: list[str]):
+def predict_test(
+    model,
+    test_loader,
+    device,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    tta_hflip: bool,
+    bias_json: str | None,
+    class_names: list[str],
+):
     model.eval()
     all_preds, all_files = [], []
-    use_amp = device.type == "cuda"
-    non_blocking = use_amp
+    non_blocking = device.type == "cuda"
 
     for inputs, fnames in test_loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
-        with torch.amp.autocast(device.type, enabled=use_amp):
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=amp_enabled):
             outputs = model(inputs)
             if tta_hflip:
                 outputs = 0.5 * (outputs + model(inputs.flip(3)))
-        all_preds.append(outputs.cpu().numpy())
+        all_preds.append(outputs.float().cpu().numpy())
         all_files.extend(fnames)
 
     logits = np.vstack(all_preds) if all_preds else np.zeros((0, len(class_names)))
@@ -759,12 +997,26 @@ def main():
         label_smoothing=args.label_smoothing,
     )
 
+    amp_enabled, amp_dtype, use_scaler = _resolve_amp(device, args.amp_dtype)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    print(f"=> AMP config: enabled={amp_enabled}, dtype={amp_dtype}, grad_scaler={use_scaler}")
+
     if args.eval_only:
         checkpoint = torch.load(best_checkpoint, weights_only=False, map_location=device)
-        model.load_state_dict(checkpoint["model_state"])
+        state_dict = checkpoint["model_state"] if isinstance(checkpoint, dict) and "model_state" in checkpoint else checkpoint
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if missing or unexpected:
+            print(f"Warning: load_state_dict non-strict | missing={len(missing)}, unexpected={len(unexpected)}")
         valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
-            model, valid_loader, criterion, device, class_names,
-            save_path=best_logits_path, tta_hflip=args.val_tta_hflip,
+            model,
+            valid_loader,
+            criterion,
+            device,
+            class_names,
+            amp_enabled,
+            amp_dtype,
+            save_path=best_logits_path,
+            tta_hflip=args.val_tta_hflip,
         )
         print(f"Eval-only | ValidLoss={valid_loss:.4f} | ValidAcc={valid_acc:.4f} | ValidF1={valid_f1:.4f}")
         print(valid_report)
@@ -772,14 +1024,22 @@ def main():
         if args.tune_other_bias:
             tune_other_bias(best_logits_path, class_names, bias_json_out)
 
-        files, logits = predict_test(model, test_loader, device, args.tta_hflip, args.logit_bias_json, class_names)
+        files, logits = predict_test(
+            model,
+            test_loader,
+            device,
+            amp_enabled,
+            amp_dtype,
+            args.tta_hflip,
+            args.logit_bias_json,
+            class_names,
+        )
         save_predictions_csv(files, logits, class_names, output_dir)
         return
 
     set_backbone_trainable(model, freeze_backbone=True, unfreeze_earlier=False, unfreeze_all=False)
     optimizer = build_optimizer(model, args, phase2=False)
     scheduler = make_scheduler(optimizer, args, remaining_epochs=max(1, args.freeze_epochs))
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_valid_acc = 0.0
     best_state_dict = None
@@ -801,10 +1061,26 @@ def main():
 
         mixup_alpha = args.mixup_alpha if epoch <= int(args.epochs * args.mixup_stop_frac) else 0.0
         train_loss, train_acc = train_one_epoch(
-            model, train_loader, optimizer, criterion, device, scaler, mixup_alpha=mixup_alpha
+            model,
+            train_loader,
+            optimizer,
+            criterion,
+            device,
+            scaler,
+            amp_enabled,
+            amp_dtype,
+            mixup_alpha=mixup_alpha,
+            grad_clip=args.grad_clip,
         )
         valid_loss, valid_acc, valid_f1, _, _ = validate(
-            model, valid_loader, criterion, device, class_names, tta_hflip=args.tta_hflip
+            model,
+            valid_loader,
+            criterion,
+            device,
+            class_names,
+            amp_enabled,
+            amp_dtype,
+            tta_hflip=args.val_tta_hflip,
         )
         if isinstance(scheduler, optim.lr_scheduler.ReduceLROnPlateau):
             scheduler.step(valid_acc)
@@ -838,8 +1114,15 @@ def main():
         model.load_state_dict(best_state_dict)
 
     valid_loss, valid_acc, valid_f1, valid_report, _ = validate(
-        model, valid_loader, criterion, device, class_names,
-        save_path=best_logits_path, tta_hflip=args.val_tta_hflip,
+        model,
+        valid_loader,
+        criterion,
+        device,
+        class_names,
+        amp_enabled,
+        amp_dtype,
+        save_path=best_logits_path,
+        tta_hflip=args.val_tta_hflip,
     )
     print(f"\nBest valid acc: {best_valid_acc:.4f} | Final valid acc: {valid_acc:.4f} | Valid F1: {valid_f1:.4f}")
     print("\n=== Validation Classification Report ===")
@@ -848,7 +1131,16 @@ def main():
     if args.tune_other_bias:
         tune_other_bias(best_logits_path, class_names, bias_json_out)
 
-    files, logits = predict_test(model, test_loader, device, args.tta_hflip, args.logit_bias_json, class_names)
+    files, logits = predict_test(
+        model,
+        test_loader,
+        device,
+        amp_enabled,
+        amp_dtype,
+        args.tta_hflip,
+        args.logit_bias_json,
+        class_names,
+    )
     save_predictions_csv(files, logits, class_names, output_dir)
 
 
